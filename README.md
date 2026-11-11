@@ -29,6 +29,12 @@ middleware).
   Pages with images in the text, tables or structured documents are converted right away, with an
   **Undo** below the composer. Light formatting (a few links, one list) gets a **Convert to Markdown**
   button instead. You can choose *Smart*, *Always* or *Never automatically* in settings.
+- **Whole-page pastes keep the article only; the full page is one click away.** Select a whole page
+  (Cmd+A) and paste: navigation, author line, date, ads, related links and comments are left out and
+  only the article becomes Markdown. The row below the composer says how much was removed;
+  **Restore full page** swaps in the whole page, **Undo** still brings back the pasted text. A partial
+  selection is never trimmed and converts exactly as in 0.2.1. The article is found locally with
+  Readability, without going online. It can be turned off in settings.
 - **Images on the page come along.** The plugin backend downloads them to a local cache and the draft
   shows them as Markdown images. A strip above the composer lists the web images that will be sent;
   × removes one. Avatars and icons (96 px or smaller) are skipped when the page has real images.
@@ -89,6 +95,7 @@ The plugin never changes your Hermes configuration.
 | Setting | Default | Notes |
 |---|---|---|
 | When pasting web content | Smart | Smart / Always convert / Never automatically |
+| Whole-page pastes keep the article only | On | When off, a whole page converts in full, as in 0.2.1 |
 | Limit images per paste | Off | When on: at most N images (default 10); the rest stay as links. When off, a paste still downloads at most 50 on its own; **Download N more** fetches the rest |
 | Limit image size | Off | When on: largest size per image in MB (default 10). The backend never keeps an image over 20 MB |
 | Delete downloaded images automatically | On | Deletes cache folders older than the retention days, only the plugin's own dated folders |
@@ -141,7 +148,11 @@ The plugin never changes your Hermes configuration.
   you paste it; without one (after a plugin reload, or a screenshot over 20 MB) it is matched by
   order, so if you also removed its attachment and added another image with +, the label can
   point at that image.
-- Web content over 512 KB or 20,000 elements is not converted ("too large").
+- Web content over 512 KB or 20,000 elements is not converted ("too large"). For a whole-page paste the
+  limits apply to the article; the raw HTML may be up to 2 MB. A whole page with more than 20,000
+  elements can be used as its article only (**Restore full page** is unavailable).
+- Telling a whole page from a partial selection is a heuristic (does the paste start and end like site
+  navigation or a footer); it can be wrong on pages it has not seen. If too much went, **Restore full page**.
 - Automatic deletion removes cached files only; old chats that showed those images cannot show them
   after the retention period. Replies already given are not affected.
 - When Desktop talks to a remote Hermes, web images are downloaded on the remote machine.
@@ -164,4 +175,5 @@ licences are in `tests/convert/SOURCES.md`.
 
 ## License
 
-MIT. `desktop/plugin.js` bundles turndown and turndown-plugin-gfm (both MIT, © Dom Christie).
+MIT. `desktop/plugin.js` bundles turndown and turndown-plugin-gfm (both MIT, © Dom Christie) and
+@mozilla/readability (Apache-2.0, © 2010 Arc90 Inc and Mozilla); see `NOTICE`.

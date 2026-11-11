@@ -11,7 +11,7 @@ cd "$ROOT"
 TIER="${VERIFY_TIER:-fast}"
 echo "== rich-paste verify (tier=$TIER, root=$ROOT)"
 
-[ -d node_modules/turndown ] || npm ci --no-audit --no-fund
+[ -d node_modules/turndown ] && [ -d node_modules/@mozilla/readability ] || npm ci --no-audit --no-fund
 
 echo "== QA2 QA3 QA4 QA8: pytest (interleave, rp_cache, plugin_api routes)"
 uv run --quiet --no-project --with 'pytest==9.*' --with fastapi --with httpx --with pillow --with 'resvg-py==0.5.0' python -m pytest tests -q -p no:cacheprovider
@@ -21,7 +21,8 @@ node --test tests/desktop/
 
 echo "== QA9: rebuilt desktop/plugin.js is byte-identical to the checked-in one"
 SNAP="$(mktemp)"
-trap 'rm -f "$SNAP"' EXIT
+RELEASE="$(mktemp -d)"
+trap 'rm -f "$SNAP"; rm -rf "$RELEASE"' EXIT
 cp desktop/plugin.js "$SNAP"
 npm run --silent build >/dev/null 2>&1
 if ! cmp -s "$SNAP" desktop/plugin.js; then
@@ -31,8 +32,14 @@ if ! cmp -s "$SNAP" desktop/plugin.js; then
 fi
 echo "QA9 ok: desktop/plugin.js up to date ($(wc -c < desktop/plugin.js | tr -d ' ') bytes)"
 
-echo "== QA1: hermes plugins validate . --install-deps"
-VALIDATE_OUT="$(hermes plugins validate . --install-deps 2>&1 || true)"
+# The release snapshot: the files git would ship (tracked plus new, not ignored), minus docs/, which is not
+# exported to the public repository; the users install this. docs/ holds third-party sample pages that the
+# security scan rightly flags, and they never reach a release (orchestrator ruling 2026-11-11).
+echo "== QA1: hermes plugins validate <release snapshot without docs/> --install-deps"
+git ls-files -z --cached --others --exclude-standard | grep -zv '^docs/' | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done \
+  | tar --null -T - -cf - | tar -xf - -C "$RELEASE"
+[ -f "$RELEASE/plugin.yaml" ] && [ -f "$RELEASE/desktop/plugin.js" ] && [ ! -e "$RELEASE/docs" ] || { echo "FAIL QA1: release snapshot incomplete" >&2; exit 1; }
+VALIDATE_OUT="$(hermes plugins validate "$RELEASE" --install-deps 2>&1 || true)"
 printf '%s\n' "$VALIDATE_OUT" | grep -E '^(✓|✗|◆|  ·|Validation)' || true
 printf '%s\n' "$VALIDATE_OUT" | grep -qx 'Validation passed.' || { echo "FAIL QA1: validate did not pass" >&2; exit 1; }
 if printf '%s\n' "$VALIDATE_OUT" | grep -q '^✗'; then echo "FAIL QA1: validate reported a failure" >&2; exit 1; fi

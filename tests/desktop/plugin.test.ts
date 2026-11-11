@@ -1,11 +1,16 @@
 // Glue test: desktop/src/plugin.ts bundled against a mock SDK (paste → hint → convert → middleware).
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
-import domino from '@mixmark-io/domino'
+import { JSDOM } from 'jsdom'
 import { setLocale } from '../../desktop/src/i18n.ts'
+import { convertHtml, fillImages } from '../../desktop/src/convert.ts'
+import { prepareHtml } from '../../desktop/src/maincontent.ts'
 import { noCount } from './sent-view.ts'
 
 setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers English
@@ -23,7 +28,8 @@ async function loadPlugin() {
 }
 
 const execCommands: string[] = []
-;(globalThis as Record<string, unknown>).DOMParser = class { parseFromString(html: string) { return domino.createDocument(html) } }
+// jsdom, not domino: Readability (0.3.0 整页只留正文) needs a fuller DOM than domino has (domino: «nodeList is not iterable»).
+;(globalThis as Record<string, unknown>).DOMParser = class { parseFromString(html: string) { return new JSDOM(html).window.document } }
 ;(globalThis as Record<string, unknown>).document = Object.assign(new EventTarget(), {
   activeElement: null as unknown,
   visibilityState: 'visible',
@@ -1593,4 +1599,746 @@ test('dogfood 11-10: every 预览 button is blue text; the restart tip does not 
   assert.ok(previews.length >= 2, String(previews.length))
   for (const b of previews) assert.match(b, /variant: 'text'[^]*className: 'rp-link'|className: 'rp-link'[^]*variant: 'text'/, b)
   assert.doesNotMatch(src, /粘贴文件、TIFF 转 PNG 等新功能/)
+})
+
+// ---- 0.3.0 整页粘贴只留正文 (qa.md QA4 QA4b QA5 QA7b QA8 QA13) ----
+const WHOLE = readFileSync(new URL('./fixtures/maincontent/whole-page.html', import.meta.url), 'utf8')
+/** Desktop's plain text for the paste: only where it sits in the draft matters here. */
+const PLAIN_WHOLE = '示例文章（整页粘贴的纯文本）\n导航 正文 评论 页脚'
+const FIGURE = 'https://example.test/img/figure.png'
+const AVATAR = 'https://example.test/img/avatar.png'
+const jsdomParse = (html: string) => new JSDOM(html).window.document
+const imgPath = (url: string) => `/c/rich-paste-cache/${url.split('/').pop()}`
+/** Markdown with every image downloaded to imgPath, as the plugin writes it. */
+function mdOf(html: string, only?: string[]) {
+  const c = convertHtml(html)
+  const map: Record<string, string> = {}
+  for (const i of c.images) if (!only || only.includes(i.src)) map[i.src] = imgPath(i.src)
+  return fillImages(c, map, Object.fromEntries(c.images.filter(i => !(i.src in map)).map(i => [i.src, 'count' as const])))
+}
+const PREP = prepareHtml(WHOLE, { mainContent: true, parse: jsdomParse }) as { kind: string; target: string; removedChars: number }
+const CLEAN_MD = mdOf(PREP.target)
+const FULL_MD = mdOf(WHOLE)
+const CLEANED_ROW = `已只留正文，去掉了 ${PREP.removedChars} 字导航、评论等`
+function imgBackend(extra: (path: string, opts: any) => unknown = () => ({})) {
+  return (path: string, opts: any) => (path === '/fetch-images'
+    ? { results: [{ url: opts.body.urls[0], path: imgPath(opts.body.urls[0]), error: null }] }
+    : extra(path, opts))
+}
+const fetchedUrls = (rest: unknown[]) => (rest as any[]).filter(r => r.path === '/fetch-images').map(r => r.opts.body.urls[0])
+const pasteWhole = (listeners: Record<string, ((e: unknown) => void)[]>, html = WHOLE, plain = PLAIN_WHOLE) => paste(listeners, { 'text/html': html, 'text/plain': plain })
+
+test('0.3.0 fixture: the whole page is cleaned, and the article and full Markdown differ as expected', () => {
+  assert.equal(PREP.kind, 'whole')
+  assert.doesNotMatch(CLEAN_MD, /MARKNAV|MARKCOMMENT|MARKFOOTER/)
+  assert.match(CLEAN_MD, /MARKP1[^]*MARKFIG[^]*MARKP8/)
+  assert.match(FULL_MD, /MARKNAV[^]*MARKP1[^]*MARKCOMMENT[^]*MARKFOOTER/)
+})
+
+test('0.3.0 QA5 QA13: auto conversion keeps the article; 恢复全文 swaps in the full page, typed text stays; 撤销 gives the paste back', async () => {
+  const { ctx, regs, listeners, store, rest } = makeCtx(imgBackend())
+  delete store.convert_mode // smart: an image inside text converts by itself
+  plugin.register(ctx)
+  const fetched: unknown[] = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = (async (...args: unknown[]) => { fetched.push(args); throw new Error('no network in tests') }) as typeof fetch
+  try {
+    mock.calls.length = 0
+    execCommands.length = 0
+    mock.composer.draft = PLAIN_WHOLE
+    pasteWhole(listeners)
+    assert.equal(rest.length, 0, 'judging and extraction make no request')
+    await tick(40)
+    assert.equal(mock.composer.draft, CLEAN_MD)
+    let row = regs.hint.render()
+    assert.ok(find(row, byText(CLEANED_ROW)), rowText(row))
+    assert.ok(find(row, byText('恢复全文')) && find(row, byText('撤销')))
+    assert.deepEqual(fetchedUrls(rest), [FIGURE], 'only the article image')
+
+    mock.composer.draft += '\n后缀A'
+    find(row, byText('恢复全文')).props.onClick()
+    await tick(40)
+    assert.equal(mock.composer.draft, FULL_MD + '\n后缀A')
+    row = regs.hint.render()
+    assert.ok(find(row, byText('已自动转为 Markdown')), 'back to the plain converted row')
+    assert.equal(find(row, byText('恢复全文')), null)
+    assert.deepEqual(fetchedUrls(rest).slice(1).sort(), [AVATAR, FIGURE], 'the restore downloads the page images only, never the page')
+
+    mock.composer.draft += '\n后缀B'
+    find(row, byText('撤销')).props.onClick()
+    await tick(20)
+    assert.equal(mock.composer.draft, PLAIN_WHOLE + '\n后缀A\n后缀B')
+    assert.deepEqual(fetched, [], 'no fetch() of its own')
+    assert.deepEqual(execCommands, [])
+    assert.equal(callsOf('insertText').length, 0, 'every write is host.composer.setDraft')
+    assert.ok(callsOf('setDraft').every(c => c.args[0] === 's1'))
+  } finally {
+    globalThis.fetch = realFetch
+    mock.composer.draft = ''
+  }
+})
+
+test('0.3.0 QA5: 撤销 right after the cleaning gives the pasted text back; the button converts the same way again', async () => {
+  const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners)
+  await tick(40)
+  find(regs.hint.render(), byText('撤销')).props.onClick()
+  await tick(20)
+  assert.equal(mock.composer.draft, PLAIN_WHOLE)
+  find(regs.hint.render(), byText('转为 Markdown')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, CLEAN_MD)
+  assert.ok(find(regs.hint.render(), byText('恢复全文')))
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 U-BEH-6: the 转为 Markdown button (never mode) cleans too and offers 恢复全文', async () => {
+  const { ctx, regs, listeners } = makeCtx(imgBackend())
+  plugin.register(ctx) // makeCtx's default is never
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners)
+  find(regs.hint.render(), byText('转为 Markdown')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, CLEAN_MD)
+  const row = regs.hint.render()
+  assert.ok(find(row, byText(CLEANED_ROW)))
+  find(row, byText('恢复全文')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, FULL_MD)
+  assert.ok(find(regs.hint.render(), byText('已转换')))
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5: when the article Markdown was edited away, 恢复全文 does not overwrite the draft and says so', async () => {
+  const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners)
+  await tick(40)
+  mock.composer.draft = '用户改写了整段'
+  mock.calls.length = 0
+  find(regs.hint.render(), byText('恢复全文')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, '用户改写了整段')
+  assert.equal(callsOf('setDraft').length, 0)
+  assert.ok(callsOf('notify').some(c => c.args[0].message === '转换后的内容已经改过，没有恢复全文'))
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 races: a send, a chat switch or a second paste during 恢复全文 keep its result out', async () => {
+  // a send
+  {
+    const { gates, handler } = gatedBackend()
+    const { ctx, regs, listeners, store } = makeCtx(handler)
+    delete store.convert_mode
+    plugin.register(ctx)
+    mock.composer.draft = PLAIN_WHOLE
+    pasteWhole(listeners)
+    await tick(10)
+    gates.splice(0).forEach(g => g.open())
+    await tick(30)
+    const converted = mock.composer.draft
+    assert.match(converted, /MARKP1/)
+    find(regs.hint.render(), byText('恢复全文')).props.onClick()
+    await tick(10)
+    assert.ok(regs.hint.render(), 'busy row while restoring')
+    await regs['attach-markers'].data.handler({ text: converted, attachments: [] })
+    gates.splice(0).forEach(g => g.open())
+    await tick(30)
+    assert.equal(mock.composer.draft, converted, 'the sent draft is not touched')
+    assert.equal(regs.hint.render(), null)
+  }
+  // a chat switch
+  {
+    const { gates, handler } = gatedBackend()
+    const { ctx, regs, listeners, store } = makeCtx(handler)
+    delete store.convert_mode
+    plugin.register(ctx)
+    mock.composer.draft = PLAIN_WHOLE
+    pasteWhole(listeners)
+    await tick(10)
+    gates.splice(0).forEach(g => g.open())
+    await tick(30)
+    const converted = mock.composer.draft
+    find(regs.hint.render(), byText('恢复全文')).props.onClick()
+    await tick(10)
+    mock.host.state.focusedSessionId.set('s2')
+    mock.calls.length = 0
+    gates.splice(0).forEach(g => g.open())
+    await tick(30)
+    assert.equal(mock.composer.draft, converted)
+    assert.equal(callsOf('setDraft').length, 0)
+    assert.ok(callsOf('notify').some(c => c.args[0].message === '会话已切换，转换结果没有写入'))
+    mock.host.state.focusedSessionId.set('s1')
+  }
+  // a second paste: the restore replaces only its own Markdown and leaves the new paste's row
+  {
+    const { gates, handler } = gatedBackend()
+    const { ctx, regs, listeners, store } = makeCtx(handler)
+    delete store.convert_mode
+    plugin.register(ctx)
+    mock.composer.draft = PLAIN_WHOLE
+    pasteWhole(listeners)
+    await tick(10)
+    gates.splice(0).forEach(g => g.open())
+    await tick(30)
+    find(regs.hint.render(), byText('恢复全文')).props.onClick()
+    await tick(10)
+    mock.composer.draft += '\n看这个链接'
+    paste(listeners, { 'text/html': '<p>看<a href="https://h.test/x">这个链接</a></p>', 'text/plain': '看这个链接' })
+    assert.ok(find(regs.hint.render(), byText('转为 Markdown')), 'the second paste offers')
+    gates.splice(0).forEach(g => g.open())
+    await tick(30)
+    assert.match(mock.composer.draft, /MARKFOOTER[^]*\n看这个链接$/)
+    assert.ok(find(regs.hint.render(), byText('转为 Markdown')), 'the second paste keeps its row')
+  }
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 review A:B1: a send while 恢复全文 reads the draft keeps the full page out of the new draft', async () => {
+  const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners)
+  await tick(40)
+  const converted = mock.composer.draft
+  // The restore's draft read answers with the draft as it was, only after the message went.
+  const realGet = mock.host.composer.getDraft
+  const held: (() => void)[] = []
+  mock.host.composer.getDraft = async () => { const text = mock.composer.draft; await new Promise<void>(r => held.push(r)); return text }
+  try {
+    find(regs.hint.render(), byText('恢复全文')).props.onClick()
+    await tick(40)
+    assert.ok(held.length > 0, 'the restore is reading the draft')
+  } finally {
+    mock.host.composer.getDraft = realGet
+  }
+  await regs['attach-markers'].data.handler({ text: converted, attachments: [] })
+  mock.composer.draft = '发送后新写的草稿'
+  mock.calls.length = 0
+  held.forEach(r => r())
+  await tick(30)
+  assert.equal(mock.composer.draft, '发送后新写的草稿')
+  assert.equal(callsOf('setDraft').length, 0, 'nothing written after the send')
+  assert.equal(regs.hint.render(), null)
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 review A: the same article pasted again during 恢复全文 — neither copy is overwritten; 撤销 undoes its own paste', async () => {
+  const { gates, handler } = gatedBackend()
+  const { ctx, regs, listeners, store } = makeCtx(handler)
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners)
+  await tick(10)
+  gates.splice(0).forEach(g => g.open())
+  await tick(30)
+  const article = mock.composer.draft
+  find(regs.hint.render(), byText('恢复全文')).props.onClick()
+  await tick(10)
+  const restoreGates = gates.length
+  assert.ok(restoreGates > 0, 'the restore waits on its images')
+  // The same page again (another footer, same article): its Markdown is the same as the first one's.
+  const plainB = PLAIN_WHOLE + '（又粘了一次）'
+  mock.composer.draft += '\n' + plainB
+  pasteWhole(listeners, WHOLE.replace(/MARKFOOTER/g, 'MARKFOOTB'), plainB)
+  await tick(10)
+  gates.slice(restoreGates).forEach(g => g.open())
+  await tick(30)
+  assert.equal(mock.composer.draft, `${article}\n${article}`, 'the second paste converted')
+  mock.calls.length = 0
+  gates.splice(0, restoreGates).forEach(g => g.open())
+  await tick(30)
+  assert.equal(mock.composer.draft, `${article}\n${article}`, 'neither copy is replaced by the full page')
+  assert.equal(callsOf('setDraft').length, 0)
+  assert.ok(callsOf('notify').some(c => c.args[0].message === '输入框里有两份相同的正文，分不清是哪一份，没有恢复全文'))
+  find(regs.hint.render(), byText('撤销')).props.onClick()
+  await tick(20)
+  assert.equal(mock.composer.draft, `${article}\n${plainB}`, 'the second paste\'s 撤销 gives back its own text')
+  mock.composer.draft = ''
+})
+
+/** The fixture with a second picture in the article, for the count limit (再下载). */
+const WHOLE_2 = WHOLE.replace('</figure>', '</figure><figure><img src="https://example.test/img/figure2.png" alt="示意图二"><figcaption>第二张图MARKFIG2</figcaption></figure>')
+const FIGURE2 = 'https://example.test/img/figure2.png'
+
+test('0.3.0 QA5 review A: 再下载 keeps the row — cleaned → 再下载 → 恢复全文 → 撤销', async () => {
+  const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+  delete store.convert_mode
+  store.limit_images = true
+  store.max_images = 1
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners, WHOLE_2)
+  await tick(40)
+  assert.match(mock.composer.draft, /图片未下载（超出张数上限）：示意图二/)
+  mock.composer.draft += '\n后缀A'
+  find(regs['more-images'].render(), byText('再下载 1 张')).props.onClick()
+  await tick(40)
+  assert.ok(mock.composer.draft.includes(`![示意图二](${imgPath(FIGURE2)})`), mock.composer.draft.slice(-300))
+  const row = regs.hint.render()
+  assert.ok(find(row, byText('恢复全文')) && find(row, byText('撤销')), 'the row stays after its own 再下载')
+  find(row, byText('恢复全文')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, mdOf(WHOLE_2, [FIGURE]) + '\n后缀A')
+  find(regs.hint.render(), byText('撤销')).props.onClick()
+  await tick(20)
+  assert.equal(mock.composer.draft, PLAIN_WHOLE + '\n后缀A')
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 (ruling 21:4x, review A incremental B2): two identical articles — 再下载 for the second changes nothing and turns its 撤销/恢复全文 off', async () => {
+  const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+  delete store.convert_mode
+  store.limit_images = true
+  store.max_images = 1
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners, WHOLE_2)
+  await tick(40)
+  const article = mock.composer.draft
+  const plainB = PLAIN_WHOLE + '（乙）'
+  mock.composer.draft += '\n' + plainB
+  pasteWhole(listeners, WHOLE_2.replace(/MARKFOOTER/g, 'MARKFOOTB'), plainB)
+  await tick(40)
+  assert.equal(mock.composer.draft, `${article}\n${article}`, 'the same Markdown twice')
+  mock.calls.length = 0
+  find(regs['more-images'].render(), byText('再下载 1 张')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, `${article}\n${article}`, 'neither copy changed')
+  assert.equal(callsOf('setDraft').length, 0)
+  assert.ok(callsOf('notify').some(c => c.args[0].message === '输入框里的转换内容对不上，没有改动；撤销和恢复全文已停用'))
+  assert.equal(regs.hint.render(), null, 'no 撤销 or 恢复全文 left to land on the first copy')
+  assert.equal(regs['more-images'].render(), null)
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 (ruling 21:4x): 再下载 with a link outside the row\'s own Markdown changes nothing', async () => {
+  const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+  delete store.convert_mode
+  store.limit_images = true
+  store.max_images = 1
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners, WHOLE_2)
+  await tick(40)
+  // The user copied the image link out of the converted text, then edited the converted text's copy away.
+  const link = /\[图片未下载（超出张数上限）：示意图二\]\([^)]*\)/.exec(mock.composer.draft)![0]
+  assert.ok(regs.hint.render())
+  mock.composer.draft = `${link}\n` + mock.composer.draft.replace(link, '（删掉了）')
+  // The row's own Markdown is now gone: 再下载 must not write the image into the copy outside it.
+  mock.calls.length = 0
+  const before = mock.composer.draft
+  find(regs['more-images'].render(), byText('再下载 1 张')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, before)
+  assert.equal(callsOf('setDraft').length, 0)
+  assert.ok(callsOf('notify').some(c => c.args[0].message === '输入框里的转换内容对不上，没有改动；撤销和恢复全文已停用'))
+  assert.equal(regs.hint.render(), null)
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 review A: 恢复全文 → 再下载 → 撤销 gives the pasted text back', async () => {
+  const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+  delete store.convert_mode
+  store.limit_images = true
+  store.max_images = 1
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners, WHOLE_2)
+  await tick(40)
+  find(regs.hint.render(), byText('恢复全文')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, mdOf(WHOLE_2, [FIGURE]))
+  find(regs['more-images'].render(), byText('再下载 2 张')).props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, mdOf(WHOLE_2))
+  find(regs.hint.render(), byText('撤销')).props.onClick()
+  await tick(20)
+  assert.equal(mock.composer.draft, PLAIN_WHOLE)
+  assert.equal(callsOf('notify').filter(c => /改过/.test(c.args[0].message)).length, 0)
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 review B S1 (ruling): whether to convert is decided on the page as pasted, not on its article', async () => {
+  const run = async (mode: string, html: string) => {
+    const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+    store.convert_mode = mode
+    plugin.register(ctx)
+    mock.composer.draft = PLAIN_WHOLE
+    pasteWhole(listeners, html)
+    await tick(40)
+    const out = { draft: mock.composer.draft, row: rowText(regs.hint.render()) }
+    mock.composer.draft = ''
+    return out
+  }
+  // Article: a title and paragraphs (smart alone would only offer); the page: pictures in text → converts by itself.
+  const noFigure = WHOLE.replace(/<figure>.*?<\/figure>/, '')
+  const a = prepareHtml(noFigure, { mainContent: true, parse: jsdomParse }) as { kind: string; target: string }
+  assert.equal(a.kind, 'whole')
+  const smart = await run('smart', noFigure)
+  assert.equal(smart.draft, mdOf(a.target))
+  assert.match(smart.row, /已只留正文/)
+  // Article with no formatting at all (no <h1> on the page): always still converts.
+  const plainArticle = noFigure.replace(/<h1>.*?<\/h1>/, '')
+  const b = prepareHtml(plainArticle, { mainContent: true, parse: jsdomParse }) as { kind: string; target: string }
+  assert.equal(b.kind, 'whole')
+  const always = await run('always', plainArticle)
+  assert.equal(always.draft, mdOf(b.target))
+  assert.doesNotMatch(always.draft, /MARKNAV|MARKFOOTER/)
+})
+
+test('0.3.0 QA5: images the full page adds are under the same count limit (再下载 for the rest)', async () => {
+  const { ctx, regs, listeners, store, rest } = makeCtx(imgBackend())
+  delete store.convert_mode
+  store.limit_images = true
+  store.max_images = 1
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners)
+  await tick(40)
+  find(regs.hint.render(), byText('恢复全文')).props.onClick()
+  await tick(40)
+  assert.deepEqual(fetchedUrls(rest), [FIGURE, FIGURE], 'one image per conversion')
+  assert.equal(mock.composer.draft, mdOf(WHOLE, [FIGURE]))
+  assert.match(mock.composer.draft, /图片未下载（超出张数上限）/)
+  assert.ok(regs['more-images'].render(), '再下载 offered')
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA5 U-ACC-4: a partial selection converts the same with the setting on and off; off, a whole page converts in full', async () => {
+  const run = async (mainContent: boolean, html: string, plain: string) => {
+    const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+    store.convert_mode = 'always'
+    store.main_content = mainContent
+    plugin.register(ctx)
+    mock.composer.draft = plain
+    paste(listeners, { 'text/html': html, 'text/plain': plain })
+    await tick(40)
+    const out = { draft: mock.composer.draft, row: rowText(regs.hint.render()) }
+    mock.composer.draft = ''
+    return out
+  }
+  const on = await run(true, HTML, PLAIN)
+  const off = await run(false, HTML, PLAIN)
+  assert.equal(on.draft, off.draft)
+  assert.equal(on.draft, mdOf(HTML))
+  const wholeOff = await run(false, WHOLE, PLAIN_WHOLE)
+  assert.equal(wholeOff.draft, FULL_MD, 'setting off: the whole page as in 0.2.1')
+  assert.doesNotMatch(wholeOff.row, /恢复全文|已只留正文/)
+})
+
+test('0.3.0 QA4b: a page over 512 KB is cleaned, restored in full and undone; over 20000 elements it is too big (QA16)', async () => {
+  const comments = '<div class="comment"><p>读者留言MARKCOMMENT，内容很长很长。</p></div>'.repeat(7000)
+  const big = WHOLE.replace('</section>', comments + '</section>')
+  assert.ok(Buffer.byteLength(big) > 512 * 1024 && Buffer.byteLength(big) < 2 * 1024 * 1024)
+  {
+    const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+    delete store.convert_mode
+    plugin.register(ctx)
+    mock.composer.draft = PLAIN_WHOLE
+    pasteWhole(listeners, big)
+    await tick(60)
+    assert.equal(mock.composer.draft, CLEAN_MD)
+    find(regs.hint.render(), byText('恢复全文')).props.onClick()
+    await tick(200)
+    assert.match(mock.composer.draft, /MARKFOOTER/)
+    find(regs.hint.render(), byText('撤销')).props.onClick()
+    await tick(20)
+    assert.equal(mock.composer.draft, PLAIN_WHOLE)
+  }
+  {
+    // QA16 (owner 2026-11-11): more than 20000 elements is too big before any judging, as in 0.2.1 —
+    // no cleaning with a greyed 恢复全文 any more.
+    const many = WHOLE.replace('</footer>', `<div class="footer-links">${'<span>.</span>'.repeat(25000)}</div></footer>`)
+    const { ctx, regs, listeners, store, rest } = makeCtx(imgBackend())
+    delete store.convert_mode
+    plugin.register(ctx)
+    mock.calls.length = 0
+    mock.composer.draft = PLAIN_WHOLE
+    pasteWhole(listeners, many)
+    await tick(60)
+    assert.equal(callsOf('notify')[0]?.args[0].message, '网页内容太大，没有转换')
+    assert.equal(mock.composer.draft, PLAIN_WHOLE)
+    assert.equal(callsOf('setDraft').length + callsOf('insertText').length, 0)
+    assert.equal(regs.hint.render(), null)
+    assert.equal(rest.length, 0)
+  }
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA4: a paste over 2 MB is refused: no conversion, no download, no long-paste entry', async () => {
+  const huge = WHOLE + `<!--${'中'.repeat(800000)}-->`
+  assert.ok(Buffer.byteLength(huge) > 2 * 1024 * 1024)
+  const { ctx, regs, listeners, store, rest } = makeCtx(imgBackend())
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.calls.length = 0
+  mock.composer.draft = ''
+  pasteWhole(listeners, huge, PLAIN_LONG)
+  await tick(30)
+  assert.equal(callsOf('notify')[0]?.args[0].message, '网页内容太大，没有转换')
+  assert.equal(rest.length, 0)
+  assert.equal(callsOf('setDraft').length + callsOf('insertText').length, 0)
+  assert.equal(regs['long-paste'].render(), null)
+  assert.equal(store.long_pastes, undefined)
+})
+
+test('0.3.0 QA5 U-DIAG-4: a long whole-page paste keeps the article aside; the send has no chrome and no .txt', async () => {
+  const { ctx, regs, listeners, store } = makeCtx(longBackend())
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.composer.draft = ''
+  pasteWhole(listeners, WHOLE, PLAIN_LONG)
+  await tick(40)
+  const row = regs['long-paste'].render()
+  assert.ok(find(row, byText(CLEANED_ROW)) && find(row, byText('恢复全文')), rowText(row))
+  const out = await regs['attach-markers'].data.handler({ text: '总结', attachments: [{ id: 'p', kind: 'file', label: '粘贴内容', path: TXT }] })
+  assert.match(out.text, /MARKP1[^]*MARKP8/)
+  assert.doesNotMatch(out.text, /MARKFOOTER|MARKCOMMENT|MARKNAV/)
+  assert.ok(!out.attachments.some((a: any) => a.path === TXT), 'the .txt is not sent as well')
+})
+
+test('0.3.0 QA5: 恢复全文 on a long paste saves the full Markdown; key, tail and length stay; it survives a reload', async () => {
+  const saves: string[] = []
+  const base = longBackend()
+  const handler = (path: string, opts: any) => {
+    if (path === '/save-markdown') saves.push(opts.body.markdown)
+    return base(path, opts)
+  }
+  const first = makeCtx(handler)
+  delete first.store.convert_mode
+  plugin.register(first.ctx)
+  mock.composer.draft = ''
+  pasteWhole(first.listeners, WHOLE, PLAIN_LONG)
+  await tick(40)
+  const before = (first.store.long_pastes as any[])[0]
+  find(first.regs['long-paste'].render(), byText('恢复全文')).props.onClick()
+  await tick(60)
+  assert.match(saves.at(-1)!, /MARKFOOTER/)
+  const after = (first.store.long_pastes as any[])
+  assert.equal(after.length, 1, 'still one entry')
+  assert.deepEqual([after[0].key, after[0].tail, after[0].chars], [before.key, before.tail, before.chars])
+  assert.notEqual(after[0].mdPath, before.mdPath)
+  assert.equal(after[0].cleaned, undefined, 'nothing but the index is stored')
+  assert.equal(find(first.regs['long-paste'].render(), byText('恢复全文')), null)
+
+  const again = makeCtx(handler)
+  Object.assign(again.store, first.store)
+  plugin.register(again.ctx)
+  const out = await again.regs['attach-markers'].data.handler({ text: '总结', attachments: [{ id: 'p', kind: 'file', label: '粘贴内容', path: TXT }] })
+  assert.match(out.text, /MARKFOOTER/, 'read back through /read-markdown')
+  assert.ok(!out.attachments.some((a: any) => a.path === TXT))
+})
+
+test('0.3.0 QA5: a long paste whose restore cannot be saved stays the article version; 改回纯文字 sends no Markdown', async () => {
+  const base = longBackend()
+  let saves = 0
+  const handler = (path: string, opts: any) => (path === '/save-markdown' && ++saves > 1 ? { path: null, error: 'disk_full' } : base(path, opts))
+  const { ctx, regs, listeners, store } = makeCtx(handler)
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.calls.length = 0
+  mock.composer.draft = ''
+  pasteWhole(listeners, WHOLE, PLAIN_LONG)
+  await tick(40)
+  find(regs['long-paste'].render(), byText('恢复全文')).props.onClick()
+  await tick(60)
+  assert.ok(callsOf('notify').some(c => c.args[0].message === '恢复全文失败，仍是正文版'))
+  assert.ok(find(regs['long-paste'].render(), byText('恢复全文')), 'still offered')
+  let out = await regs['attach-markers'].data.handler({ text: '总结', attachments: [{ id: 'p', kind: 'file', label: '粘贴内容', path: TXT }] })
+  assert.match(out.text, /MARKP1/)
+  assert.doesNotMatch(out.text, /MARKFOOTER/)
+
+  pasteWhole(listeners, WHOLE, PLAIN_LONG)
+  await tick(40)
+  find(regs['long-paste'].render(), byText('改回纯文字')).props.onClick()
+  out = await regs['attach-markers'].data.handler({ text: '总结', attachments: [{ id: 'p', kind: 'file', label: '粘贴内容', path: TXT }] })
+  assert.equal(noCount(out.text), '总结')
+  assert.deepEqual(out.attachments.map((a: any) => a.path), [TXT])
+})
+
+test('0.3.0 QA5 review conform F4: with two cleaned long pastes, 恢复全文 changes only its own entry', async () => {
+  const plainB = `${PLAIN_LONG}（乙篇）`
+  const TXT_B = TXT.replace('abcdef', 'bbbbbb')
+  const { ctx, regs, listeners, store } = makeCtx(longBackend((path: string, opts: any) => {
+    if (path === '/paste-files') {
+      return { files: Object.fromEntries(opts.body.paths.map((p: string) => [p,
+        p === TXT ? { chars: PLAIN_LONG.length, head: PLAIN_LONG.slice(0, 200), tail: PLAIN_LONG.slice(-200) }
+          : p === TXT_B ? { chars: plainB.length, head: plainB.slice(0, 200), tail: plainB.slice(-200) } : null])) }
+    }
+    return {}
+  }))
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.composer.draft = ''
+  pasteWhole(listeners, WHOLE, PLAIN_LONG)
+  await tick(40)
+  pasteWhole(listeners, WHOLE.replace(/MARKFOOTER/g, 'MARKFOOTB'), plainB)
+  await tick(40)
+  assert.equal((rowText(regs['long-paste'].render()).match(/恢复全文/g) ?? []).length, 2)
+  const before = (store.long_pastes as any[]).map(l => ({ ...l }))
+  find(regs['long-paste'].render(), byText('恢复全文')).props.onClick()
+  await tick(60)
+  const after = store.long_pastes as any[]
+  assert.equal(after.length, 2)
+  const changed = after.filter((l, i) => l.mdPath !== before[i].mdPath)
+  assert.equal(changed.length, 1, 'one entry has a new file')
+  assert.equal((rowText(regs['long-paste'].render()).match(/恢复全文/g) ?? []).length, 1, 'the other still offers it')
+  const out = await regs['attach-markers'].data.handler({ text: '总结', attachments: [
+    { id: 'a', kind: 'file', label: '粘贴内容', path: TXT }, { id: 'b', kind: 'file', label: '粘贴内容', path: TXT_B }] })
+  const text = noCount(out.text)
+  assert.equal([/MARKFOOTER/.test(text), /MARKFOOTB/.test(text)].filter(Boolean).length, 1, 'one full page, one article')
+  assert.equal((text.match(/MARKP1/g) ?? []).length, 2)
+  assert.ok(!out.attachments.some((a: any) => a.path === TXT || a.path === TXT_B))
+})
+
+test('0.3.0 QA5 review conform F4: images 恢复全文 adds are under the size limit too (link + toast)', async () => {
+  const { ctx, regs, listeners, store } = makeCtx((path: string, opts: any) => {
+    if (path !== '/fetch-images') return {}
+    const url = opts.body.urls[0]
+    return { results: [url === AVATAR ? { url, path: null, error: 'too_large' } : { url, path: imgPath(url), error: null }] }
+  })
+  delete store.convert_mode
+  plugin.register(ctx)
+  mock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners)
+  await tick(40)
+  mock.calls.length = 0
+  find(regs.hint.render(), byText('恢复全文')).props.onClick()
+  await tick(40)
+  assert.ok(mock.composer.draft.includes('[图片未下载（超出单张大小上限）：头像](https://example.test/img/avatar.png)'), mock.composer.draft)
+  assert.ok(callsOf('notify').some(c => c.args[0].message === '第 2 张超出单张大小上限，保留为链接'))
+  assert.equal(regs['more-images'].render(), null, 'no 再下载 for the size limit')
+  mock.composer.draft = ''
+})
+
+test('0.3.0 QA8: the settings page has 整页粘贴只留正文, on by default, and writes it back', () => {
+  const { ctx, regs, store } = makeCtx({ bytes: 0, files: 0, dir: '/d' })
+  plugin.register(ctx)
+  const toggle = find(regs.settings.render(), (n: any) => n.props?.label === '整页粘贴只留正文')
+  assert.ok(toggle)
+  assert.equal(toggle.props.checked, true)
+  toggle.props.onChange(false)
+  assert.equal(store.main_content, false)
+  assert.equal(find(regs.settings.render(), (n: any) => n.props?.label === '整页粘贴只留正文').props.checked, false)
+})
+
+/** A built plugin (this repo's desktop/plugin.js, or 0.2.1's from git), with its own copy of the SDK mock. */
+async function importBuilt(contents: string) {
+  const out = await build({
+    stdin: { contents, resolveDir: `${root}desktop`, sourcefile: 'plugin.js' }, bundle: true, write: false, format: 'esm', platform: 'node',
+    alias: { '@hermes/plugin-sdk': `${mocks}sdk.ts`, react: `${mocks}react.ts`, 'react/jsx-runtime': `${mocks}jsx-runtime.ts` }
+  })
+  const g = globalThis as any
+  const ownMock = g.__rpMock
+  // The bundle carries turndown's browser build, which picks window.DOMParser when it loads.
+  g.window = globalThis
+  const built = (await import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))).default
+  delete g.window
+  const builtMock = g.__rpMock
+  g.__rpMock = ownMock
+  return { built, builtMock }
+}
+let builtPlugin: Promise<{ built: any; builtMock: any }> | null = null
+const loadBuilt = () => (builtPlugin ??= importBuilt(readFileSync(`${root}desktop/plugin.js`, 'utf8')))
+/** 0.2.1 as released (commit 4e88dd5): its built plugin, and its converter. */
+const REF_0_2_1 = '4e88dd5'
+const loadBuilt021 = () => importBuilt(execFileSync('git', ['-C', root, 'show', `${REF_0_2_1}:desktop/plugin.js`], { encoding: 'utf8' }))
+async function converter021(): Promise<{ htmlToMarkdown: (html: string) => string }> {
+  const dir = mkdtempSync(join(tmpdir(), 'rp-021-'))
+  try {
+    for (const file of ['convert.ts', 'i18n.ts', 'markers.ts']) writeFileSync(join(dir, file), execFileSync('git', ['-C', root, 'show', `${REF_0_2_1}:desktop/src/${file}`]))
+    const out = await build({
+      stdin: { contents: "export { htmlToMarkdown } from './convert.ts'", resolveDir: dir, loader: 'ts' }, bundle: true, write: false,
+      format: 'esm', platform: 'node', nodePaths: [`${root}node_modules`]
+    })
+    return await import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+/** Review A, incremental round 1 (same list as docs/bench-main-content/lib.mjs): pastes whose parse inside
+ *  turndown's <x-turndown> differs from a parse of the page. As pasted, they must convert as 0.2.1 did. */
+const PARSE_CONTEXT_CASES = [
+  '<b>前文</b><textarea>后文',
+  '<p><b>前文</b></p><plaintext>后文',
+  '<p>a</p></x-turndown><p><b>b</b></p>',
+  '<!doctype html><p class="font-bold">start<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>end',
+  '<head><noscript><img src="https://invalid.test/pixel"></noscript></head><p><b>正文</b></p>'
+]
+
+test('0.3.0 QA7b: the built desktop/plugin.js cleans a whole page exactly as the entry point + converter do', async () => {
+  const { built, builtMock } = await loadBuilt()
+  const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+  delete store.convert_mode
+  built.register(ctx)
+  builtMock.composer.draft = PLAIN_WHOLE
+  pasteWhole(listeners)
+  await tick(60)
+  assert.equal(builtMock.composer.draft, CLEAN_MD)
+  assert.ok(find(regs.hint.render(), byText(CLEANED_ROW)))
+})
+
+test('0.3.0 QA14 (ruling 21:4x): the built plugin parses a whole page once; a paste converted as pasted as often as 0.2.1 did', async () => {
+  const now = await loadBuilt()
+  const v021 = await loadBuilt021()
+  // Every parse goes through DOMParser: the plugin's own and turndown's (its browser build).
+  const P = (globalThis as any).DOMParser.prototype
+  const real = P.parseFromString
+  let parses = 0
+  P.parseFromString = function (this: unknown, html: string, type: string) { parses++; return real.call(this, html, type) }
+  try {
+    const run = async ({ built, builtMock }: { built: any; builtMock: any }, mode: string, html: string, plain: string, button: boolean) => {
+      const { ctx, regs, listeners, store } = makeCtx(imgBackend())
+      store.convert_mode = mode
+      built.register(ctx)
+      builtMock.composer.draft = plain
+      parses = 0
+      paste(listeners, { 'text/html': html, 'text/plain': plain })
+      await tick(10)
+      if (button) find(regs.hint.render(), byText('转为 Markdown')).props.onClick()
+      await tick(60)
+      const out = { parses, draft: builtMock.composer.draft }
+      builtMock.composer.draft = ''
+      return out
+    }
+    assert.deepEqual(await run(now, 'smart', WHOLE, PLAIN_WHOLE, false), { parses: 1, draft: CLEAN_MD }, 'whole page: one parse')
+    for (const html of [HTML, PARSE_CONTEXT_CASES[4]]) {
+      for (const [mode, button] of [['always', false], ['never', true]] as const) {
+        const before = await run(v021, mode, html, PLAIN, button)
+        assert.deepEqual(await run(now, mode, html, PLAIN, button), before, `${mode}: ${html.slice(0, 40)}`)
+      }
+    }
+  } finally {
+    P.parseFromString = real
+  }
+})
+
+test('0.3.0 U-ACC-4 (review A incremental B1): pastes converted as pasted are byte for byte 0.2.1\'s, setting on and off', async () => {
+  const old = await converter021()
+  const built = await loadBuilt()
+  for (const html of PARSE_CONTEXT_CASES) {
+    const expected = old.htmlToMarkdown(html)
+    for (const mainContent of [true, false]) {
+      // The plugin as tests load it (turndown parses with domino) and as built (DOMParser).
+      for (const [register, composer] of [[(c: any) => plugin.register(c), mock.composer], [(c: any) => built.built.register(c), built.builtMock.composer]] as const) {
+        const { ctx, listeners, store } = makeCtx(imgBackend())
+        store.convert_mode = 'always'
+        store.main_content = mainContent
+        register(ctx)
+        composer.draft = '粘贴的纯文本'
+        paste(listeners, { 'text/html': html, 'text/plain': '粘贴的纯文本' })
+        await tick(40)
+        assert.equal(composer.draft, expected, `${mainContent ? 'on' : 'off'}: ${html}`)
+        composer.draft = ''
+      }
+    }
+  }
 })

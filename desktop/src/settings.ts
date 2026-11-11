@@ -1,4 +1,4 @@
-// Plugin settings (U-BEH-8): nine values in ctx.storage, normalised on read.
+// Plugin settings (U-BEH-8): ten values in ctx.storage, normalised on read.
 
 import type { ConvertMode } from './convert.ts'
 
@@ -14,6 +14,8 @@ export interface RichPasteSettings {
   cache_dir: string
   /** Hermes' local STT model for this plugin's 转写; '' follows Hermes' own setting (11-08). */
   stt_model: SttModel
+  /** 整页粘贴只留正文 (0.3.0, U-BEH-7): a whole-page paste keeps the article only. Off = 0.2.1. */
+  main_content: boolean
 }
 
 export type SttModel = '' | 'base' | 'small' | 'turbo'
@@ -28,7 +30,8 @@ export const DEFAULTS: Readonly<RichPasteSettings> = Object.freeze({
   cache_auto_delete: true,
   cache_days: 7,
   cache_dir: '',
-  stt_model: ''
+  stt_model: '',
+  main_content: true
 })
 
 export const KEYS = Object.keys(DEFAULTS) as (keyof RichPasteSettings)[]

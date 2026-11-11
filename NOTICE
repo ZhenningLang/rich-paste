@@ -1,0 +1,14 @@
+hermes-rich-paste
+Copyright (c) 2026 郎振宁. Licensed under the MIT License (see LICENSE).
+
+desktop/plugin.js, the built desktop half, bundles these third-party packages:
+
+- turndown 7.2.0 and turndown-plugin-gfm 1.0.2
+  Copyright (c) Dom Christie. MIT License.
+  https://github.com/mixmark-io/turndown
+
+- @mozilla/readability 0.6.0 (bundled minified)
+  Copyright (c) 2010 Arc90 Inc. Licensed under the Apache License, Version 2.0;
+  this code is heavily based on Arc90's readability.js 1.7.1, maintained by Mozilla.
+  A copy of the License is in LICENSES/Apache-2.0.txt (also at http://www.apache.org/licenses/LICENSE-2.0).
+  https://github.com/mozilla/readability

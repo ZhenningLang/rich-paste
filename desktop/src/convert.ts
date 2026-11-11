@@ -396,14 +396,25 @@ function createService(onImage: (src: string, alt: string) => string): TurndownS
   return service
 }
 
-/** HTML the converter refuses (dogfood D3): bigger than this, or with more elements. */
+/** HTML the converter refuses (dogfood D3): bigger than this, or with more elements. Applies to what
+ *  is converted: the paste, or the article of a whole page (0.3.0, U-BEH-5). */
 export const MAX_HTML_BYTES = 512 * 1024
 export const MAX_HTML_ELEMENTS = 20000
+/** ceiling: raw clipboard HTML above this is refused outright, before it is parsed (0.3.0, U-BEH-5: the cost limit of
+ *  parsing and judging; parse + Readability took a 3.3 ms median in Chromium, largest sample 946 KB). */
+export const MAX_RAW_HTML_BYTES = 2 * 1024 * 1024
+
+const utf8Length = (html: string) => new TextEncoder().encode(html || '').length
 
 /** True when pasted HTML is too large to convert; checked before any hint or conversion. */
 export function isTooLarge(html: string, doc?: { getElementsByTagName(name: string): { length: number } }): boolean {
-  if (new TextEncoder().encode(html || '').length > MAX_HTML_BYTES) return true
+  if (utf8Length(html) > MAX_HTML_BYTES) return true
   return !!doc && doc.getElementsByTagName('*').length > MAX_HTML_ELEMENTS
+}
+
+/** True when raw clipboard HTML is too large even to parse (strictly more than 2 MB, UTF-8). */
+export function rawTooLarge(html: string): boolean {
+  return utf8Length(html) > MAX_RAW_HTML_BYTES
 }
 
 const SLOT_OPEN = '\uE000'
@@ -416,8 +427,9 @@ export interface Converted {
   images: { src: string; alt: string }[]
 }
 
-/** One turndown pass: Markdown plus the images it contains, in output order (D3). */
-export function convertHtml(html: string): Converted {
+/** One turndown pass: Markdown plus the images it contains, in output order (D3). An element is
+ *  converted from a copy, without parsing HTML again (0.3.0's gate, QA14). */
+export function convertHtml(html: string | Element): Converted {
   const images: { src: string; alt: string }[] = []
   const markdown = createService((src, alt) => {
     images.push({ src, alt })
@@ -476,6 +488,6 @@ export function fillImages(converted: Converted, imageMap: Record<string, string
 }
 
 /** Convert clipboard HTML to Markdown in one pass (see convertHtml / fillImages). */
-export function htmlToMarkdown(html: string, imageMap: Record<string, string> = {}): string {
+export function htmlToMarkdown(html: string | Element, imageMap: Record<string, string> = {}): string {
   return fillImages(convertHtml(html), imageMap)
 }

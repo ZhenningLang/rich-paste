@@ -10,7 +10,7 @@ setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers E
 test('defaults match the spec', () => {
   assert.deepEqual({ ...DEFAULTS }, {
     convert_mode: 'smart', limit_images: false, max_images: 10, limit_image_size: false,
-    max_image_mb: 10, cache_auto_delete: true, cache_days: 7, cache_dir: '', stt_model: ''
+    max_image_mb: 10, cache_auto_delete: true, cache_days: 7, cache_dir: '', stt_model: '', main_content: true
   })
   assert.deepEqual(normalizeSettings(undefined), { ...DEFAULTS })
   assert.deepEqual(normalizeSettings(null), { ...DEFAULTS })
@@ -70,4 +70,13 @@ test('dogfood 11-07: the old 自动转换 switch carries over (on → always, of
 test('11-08: stt_model keeps only the offered local models; anything else follows Hermes', () => {
   for (const m of ['', 'base', 'small', 'turbo']) assert.equal(normalizeSettings({ stt_model: m }).stt_model, m)
   for (const bad of ['large-v3', 'whisper-1', 'evil', 3, null, true]) assert.equal(normalizeSettings({ stt_model: bad }).stt_model, '')
+})
+
+test('0.3.0 QA8: 整页粘贴只留正文 is on by default, also for storage saved before it existed; only a boolean turns it off', () => {
+  const read = (store: Record<string, unknown>) =>
+    readSettings({ get: <T>(k: string, fb: T) => (k in store ? store[k] as T : fb), set: () => {} }).main_content
+  assert.equal(DEFAULTS.main_content, true)
+  assert.equal(read({ convert_mode: 'smart', cache_days: 7 }), true, 'old storage without the key')
+  assert.equal(read({ main_content: false }), false)
+  for (const bad of ['false', 0, null, 'off']) assert.equal(read({ main_content: bad }), true, String(bad))
 })

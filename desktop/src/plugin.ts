@@ -10,7 +10,8 @@ import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 import { bindI18n, t } from './i18n.ts'
-import { convertHtml, describeSummary, fillImages, isTooLarge, missedImageLabel, pasteDecision, pasteShape, smallImages, type SkipReason } from './convert.ts'
+import { convertHtml, describeSummary, fillImages, missedImageLabel, pasteDecision, pasteShape, smallImages, type SkipReason } from './convert.ts'
+import { conversionSource, prepareHtml, type Prepared } from './maincontent.ts'
 import {
   applyDraftMarkers, AUDIO_EXT_RE, basename, hasChip, chipsToMarkers, insertAfterChip, CONVERTIBLE_EXT_RE, countScreenshots, isImageFile, isPluginCachePath, localImageMarkers,
   locatePasted, refChip, removeMarkers, replaceRange, screenshotChip, VIDEO_EXT_RE, type Draft, type DraftAttachment, type PendingRef,
@@ -83,6 +84,8 @@ interface Hint {
   /** Pinned composer address: a session id or `'new'`. */
   sessionId: string
   html: string
+  /** What is converted: a whole page's parsed article (QA14: no second parse), else `html`; absent = `html`. */
+  source?: string | Element
   plain: string
   summary: string
   /** Plain text past Desktop's long-paste limit: Desktop made it a .txt, so the Markdown waits for send. */
@@ -94,7 +97,20 @@ interface Hint {
   /** What an auto conversion swapped, for 撤销: the Markdown it wrote and the text it replaced
    *  (review 11-08: 撤销 swaps only that back, so text typed afterwards stays). */
   swap?: { markdown: string; original: string }
+  /** A whole page cut down to its article (0.3.0); `html` is then the article. */
+  cleaned?: Cleaned
+  /** Busy restoring the full page, not converting (the row says so). */
+  restoring?: boolean
 }
+
+/** What 恢复全文 needs (U-BEH-4): the page as pasted, and whether it may be converted whole (U-DEC-3). */
+interface Cleaned {
+  full: string
+  removedChars: number
+  restorable: boolean
+}
+
+const parseHtml = (html: string) => new DOMParser().parseFromString(html, 'text/html')
 
 interface FetchResult {
   url: string
@@ -164,6 +180,9 @@ const PLUGIN_CSS = BUSY_DOTS_CSS + '\n' + PREVIEW_CSS
 /** 「正在…」 followed by the animated dots. */
 const busyText = (text: string, after = '') =>
   jsxs('span', { children: [text, jsx('span', { className: 'rp-dots', 'aria-hidden': true }), after] })
+/** 恢复全文 at work: images counted once they download; Enter sends the draft as it is. */
+const restoringText = (p?: { done: number; total: number }) =>
+  busyText(p && p.total ? t('downloading', p.done, p.total) : t('restoring'), t('enterSendsDraft'))
 
 /** Inline (Desktop's stylesheet may lack sr-only for plugin markup): read by screen readers, not shown. */
 /** Desktop lays the underside out as one wrapping flex row: each plugin row takes a full line (11-08). */
@@ -223,7 +242,7 @@ function isComposerTarget(target: EventTarget | null): boolean {
 function refTextFromHtml(html: string): string {
   let doc: Document
   try {
-    doc = new DOMParser().parseFromString(html, 'text/html')
+    doc = parseHtml(html)
   } catch {
     return ''
   }
@@ -446,12 +465,17 @@ export default {
       markdown?: string
       /** 收起: the row is hidden; the send still swaps the .txt if it is attached (11-08). */
       hidden?: boolean
+      /** Kept the article only (0.3.0). In memory only: after a reload the row has no 恢复全文. */
+      cleaned?: Cleaned
     }
     const longPastes = atom<LongPaste[]>(loadLongPastes(ctx.storage))
     const setLongs = (next: LongPaste[]) => {
       longPastes.set(next)
-      ctx.storage.set(LONG_PASTES_KEY, next.filter(l => l.mdPath).map(({ markdown: _m, ...index }) => index))
+      ctx.storage.set(LONG_PASTES_KEY, next.filter(l => l.mdPath).map(({ markdown: _m, cleaned: _c, ...index }) => index))
     }
+    const sameLong = (a: LongPaste, b: LongPaste) => a === b || (a.sessionId === b.sessionId && longId(a) === longId(b))
+    /** The long paste whose 恢复全文 is running, with its download progress. */
+    const longRestoring = atom<{ entry: LongPaste; progress?: { done: number; total: number } } | null>(null)
     const markdownOf = async (l: LongPaste): Promise<string | null> => {
       if (typeof l.markdown === 'string') return l.markdown
       if (!l.mdPath) return null
@@ -464,18 +488,25 @@ export default {
       }
     }
     /** Write the Markdown to the cache and remember where; the entry stays usable in memory if this fails. */
-    const keepOnDisk = async (entry: LongPaste) => {
+    /** Write Markdown to the cache; its path, or null when the backend could not. */
+    const saveMarkdown = async (markdown: string | undefined): Promise<string | null> => {
       try {
         const res = await ctx.rest<{ path: string | null }>('/save-markdown', {
           method: 'POST',
-          body: { markdown: entry.markdown, cache_dir: settings.get().cache_dir || null },
+          body: { markdown, cache_dir: settings.get().cache_dir || null },
           timeoutMs: FETCH_TIMEOUT_MS
         })
-        if (!res?.path) return
-        setLongs(longPastes.get().map(l => (l === entry || (l.sessionId === entry.sessionId && longId(l) === longId(entry)) ? { ...l, mdPath: res.path } : l)))
+        return typeof res?.path === 'string' && res.path ? res.path : null
       } catch (err) {
         if (is404(err)) void checkBackend()
+        return null
       }
+    }
+    const keepOnDisk = async (entry: LongPaste) => {
+      const path = await saveMarkdown(entry.markdown)
+      if (!path) return
+      // Only while the entry still holds this Markdown: a 恢复全文 saved meanwhile keeps its own file.
+      setLongs(longPastes.get().map(l => (sameLong(l, entry) && l.markdown === entry.markdown ? { ...l, mdPath: path } : l)))
     }
     const leftover = atom<Leftover | null>(null)
     let moreRun: { cancelled: boolean } | null = null
@@ -501,21 +532,46 @@ export default {
           return
         }
         let draft = entry ? entryMarkdown! : await readDraft(lo.sessionId)
+        // A row with 撤销 / 恢复全文 finds its paste by the Markdown it wrote. Then the images go only into
+        // that Markdown, found exactly once, and the row follows it; anything else (the Markdown twice or
+        // gone, a link outside it) changes nothing and the row goes (fail-closed, orchestrator ruling
+        // 2026-11-11 21:4x; review A: a second identical paste took the first one's images and 撤销).
+        const h = entry ? null : hint.get()
+        const owner = h && h.mode === 'converted' && h.sessionId === lo.sessionId && h.swap?.markdown ? h : null
+        let start = 0
+        let end = draft.length
+        if (owner) {
+          start = draft.indexOf(owner.swap!.markdown)
+          end = start + owner.swap!.markdown.length
+        }
+        const ownMarkdownOnce = !owner || (start >= 0 && draft.indexOf(owner.swap!.markdown, start + 1) < 0)
+        let part = ownMarkdownOnce ? draft.slice(start, end) : ''
+        let mismatch = !ownMarkdownOnce
         const failed: number[] = []
         const sized: number[] = []
         for (const image of lo.images) {
+          if (mismatch) break
           const from = linkFor(missedImageLabel('count'), image.alt, image.src)
           const path = map[image.src]
           const to = path ? markerFor(image.alt, path) : linkFor(missedImageLabel(notes[image.src]), image.alt, image.src)
           if (!path) (notes[image.src] === 'size' ? sized : failed).push(image.n)
-          if (draft.includes(from)) draft = draft.replace(from, () => to) // a function: `$` in alt or URL is text, not a pattern
+          if (part.includes(from)) part = part.replace(from, () => to) // a function: `$` in alt or URL is text, not a pattern
+          else if (owner && draft.includes(from)) mismatch = true
         }
+        if (mismatch) {
+          notify('warning', t('swapMismatch'))
+          if (hint.get() === owner) setHint(null)
+          void refreshDraft()
+          leftover.set(null)
+          return
+        }
+        draft = draft.slice(0, start) + part + draft.slice(end)
         if (entry) {
           const updated: LongPaste = { ...entry, markdown: draft, images: entry.images + Object.keys(map).length, mdPath: null }
           setLongs(longPastes.get().map(l => (l === entry ? updated : l)))
           void keepOnDisk(updated)
-        } else {
-          await host.composer.setDraft(lo.sessionId, draft)
+        } else if ((await host.composer.setDraft(lo.sessionId, draft)) && owner && hint.get() === owner) {
+          hint.set({ ...owner, swap: { ...owner.swap!, markdown: part } })
         }
         if (failed.length) notify('warning', t('imagesFailed', failed))
         if (sized.length) notify('info', t('imagesTooBig', sized))
@@ -524,6 +580,49 @@ export default {
       } finally {
         if (moreRun === run) moreRun = null
       }
+    }
+
+    /** HTML → Markdown with its web images downloaded (U-BEH-2/3); null once `live` turns false.
+     *  Converting a paste and 恢复全文 both come through here, so both get the same image limits. */
+    interface Rendered {
+      markdown: string
+      images: number
+      failed: number[]
+      sizeSkipped: number[]
+      small: number
+      countSkipped: { src: string; alt: string; n: number }[]
+    }
+    const render = async (html: string | Element, live: () => boolean, onProgress: (done: number, total: number) => void): Promise<Rendered | null> => {
+      const s = settings.get()
+      // 「第 k 张」 counts every image in page order; only http(s)/data images can be downloaded.
+      const converted = convertHtml(html)   // one turndown pass (D3)
+      const allImages = unique(converted.images.map(image => image.src))
+      const sources = allImages.filter(src => /^(https?:|data:image\/)/i.test(src))
+      const failed = allImages.flatMap((src, i) => (sources.includes(src) ? [] : [i + 1]))
+      // The count limit is applied here so each image can be its own request (progress 1/3).
+      // Even «no limit» stops at MAX_IMAGES_PER_PASTE (review 11-10); the rest get «Download N more».
+      const allowed = sources.slice(0, s.limit_images ? Math.min(s.max_images, MAX_IMAGES_PER_PASTE) : MAX_IMAGES_PER_PASTE)
+      const { map, notes, sizes } = await downloadImages(allowed, s, live, true, onProgress)
+      const small = smallImages(sizes, Object.keys(map))
+      small.forEach(src => { delete map[src]; notes[src] = 'small' })
+      sources.slice(allowed.length).forEach(src => { notes[src] = 'count' })
+      if (!live()) return null
+      const countSkipped: { src: string; alt: string; n: number }[] = []
+      const sizeSkipped: number[] = []
+      sources.forEach(src => {
+        if (map[src] || notes[src] === 'small') return
+        const n = allImages.indexOf(src) + 1
+        if (notes[src] === 'count') countSkipped.push({ src, alt: converted.images.find(i => i.src === src)?.alt ?? '', n })
+        else if (notes[src] === 'size') sizeSkipped.push(n)
+        else failed.push(n)
+      })
+      failed.sort((a, b) => a - b)
+      return { markdown: fillImages(converted, map, notes), images: Object.keys(map).length, failed, sizeSkipped, small: small.length, countSkipped }
+    }
+    const reportImages = (r: Rendered) => {
+      if (r.failed.length) notify('warning', t('imagesFailed', r.failed))
+      if (r.sizeSkipped.length) notify('info', t('imagesTooBig', r.sizeSkipped))
+      if (r.small) notify('info', t('smallSkipped', r.small))
     }
 
     /** Conversions in flight; sending a chat cancels all of its own (dogfood 11-07: Enter = send as is;
@@ -536,45 +635,23 @@ export default {
       const live = () => !run.cancelled
       setHint({ ...h, mode: 'busy' })
       try {
-        const s = settings.get()
-        // 「第 k 张」 counts every image in page order; only http(s)/data images can be downloaded.
-        const converted = convertHtml(h.html)   // one turndown pass (D3)
-        const allImages = unique(converted.images.map(image => image.src))
-        const sources = allImages.filter(src => /^(https?:|data:image\/)/i.test(src))
-        const failed = allImages.flatMap((src, i) => (sources.includes(src) ? [] : [i + 1]))
-        // The count limit is applied here so each image can be its own request (progress 1/3).
-        // Even «no limit» stops at MAX_IMAGES_PER_PASTE (review 11-10); the rest get «Download N more».
-        const allowed = sources.slice(0, s.limit_images ? Math.min(s.max_images, MAX_IMAGES_PER_PASTE) : MAX_IMAGES_PER_PASTE)
-        const { map, notes, sizes } = await downloadImages(allowed, s, live, true, (done, total) => {
+        const r = await render(h.source ?? h.html, live, (done, total) => {
           setHint({ ...h, mode: 'busy', progress: { done, total } })
         })
-        const small = smallImages(sizes, Object.keys(map))
-        small.forEach(src => { delete map[src]; notes[src] = 'small' })
-        sources.slice(allowed.length).forEach(src => { notes[src] = 'count' })
-        if (!live()) return
-        const countSkipped: { src: string; alt: string; n: number }[] = []
-        const sizeSkipped: number[] = []
-        sources.forEach(src => {
-          if (map[src] || notes[src] === 'small') return
-          const n = allImages.indexOf(src) + 1
-          if (notes[src] === 'count') countSkipped.push({ src, alt: converted.images.find(i => i.src === src)?.alt ?? '', n })
-          else if (notes[src] === 'size') sizeSkipped.push(n)
-          else failed.push(n)
-        })
-        failed.sort((a, b) => a - b)
-        const markdown = fillImages(converted, map, notes)
-        if (!live()) return
+        if (!r) return
+        const { markdown, countSkipped } = r
         if (h.long) {
           // Desktop holds this paste as a .txt attachment: keep the Markdown aside; at send it replaces
           // that file in the message (11-07). Writing it into the composer would send the text twice.
           const plain = h.plain.trim()
           const key = longKey(plain)
-          const entry: LongPaste = { sessionId: h.sessionId, key, tail: longTail(plain), chars: plain.length, images: Object.keys(map).length, savedAt: Date.now(), markdown }
-          setLongs([...longPastes.get().filter(l => !(l.sessionId === h.sessionId && longId(l) === longId(entry))), entry])
+          const entry: LongPaste = {
+            sessionId: h.sessionId, key, tail: longTail(plain), chars: plain.length, images: r.images, savedAt: Date.now(), markdown,
+            ...(h.cleaned ? { cleaned: h.cleaned } : {})
+          }
+          setLongs([...longPastes.get().filter(l => !sameLong(l, entry)), entry])
           void keepOnDisk(entry)
-          if (failed.length) notify('warning', t('imagesFailed', failed))
-          if (sizeSkipped.length) notify('info', t('imagesTooBig', sizeSkipped))
-          if (small.length) notify('info', t('smallSkipped', small.length))
+          reportImages(r)
           leftover.set(countSkipped.length ? { sessionId: h.sessionId, images: countSkipped, long: longId(entry) } : null)
           setHint(null)
           return
@@ -591,13 +668,12 @@ export default {
           await host.composer.insertText(h.sessionId, markdown, { mode: 'block' })
           notify('info', h.plain.trim() ? t('appendedNoOriginal') : t('appended'))
         }
-        if (failed.length) notify('warning', t('imagesFailed', failed))
-        if (sizeSkipped.length) notify('info', t('imagesTooBig', sizeSkipped))
-        if (small.length) notify('info', t('smallSkipped', small.length))
+        reportImages(r)
         // Images held back by the count limit: the row below offers 再下载 for this paste (11-07).
         leftover.set(countSkipped.length ? { sessionId: h.sessionId, images: countSkipped } : null)
         void refreshDraft()
-        setHint(auto ? { ...h, mode: 'converted', swap: { markdown, original } } : null)
+        // A cleaned page keeps its row after the button too: it carries 恢复全文 (U-BEH-4/6).
+        setHint(auto || h.cleaned ? { ...h, mode: 'converted', swap: { markdown, original } } : null)
       } catch (err) {
         if (!live()) return
         setHint(null)
@@ -608,6 +684,104 @@ export default {
         }
       } finally {
         running.delete(run)
+      }
+    }
+
+    /** 恢复全文 in the draft (U-BEH-4): the full page converted, swapped for the article Markdown this
+     *  paste wrote (located as 撤销 does), so text typed since stays. 撤销 afterwards still gives back the
+     *  pasted plain text. Cancelled by a send like any conversion; a failure leaves the article version. */
+    const restoreFull = async (h: Hint) => {
+      const cleaned = h.cleaned
+      const swap = h.swap
+      if (!cleaned?.restorable || !swap) return
+      const run = { sessionId: h.sessionId, cancelled: false }
+      running.add(run)
+      const live = () => !run.cancelled
+      // Only this restore's own row is updated: a second paste meanwhile keeps its row.
+      let shown: Hint | null = { ...h, mode: 'busy', restoring: true }
+      setHint(shown)
+      const show = (next: Hint | null) => {
+        if (hint.get() !== shown) return
+        setHint(next)
+        shown = next
+      }
+      try {
+        const r = await render(cleaned.full, live, (done, total) => show({ ...h, mode: 'busy', restoring: true, progress: { done, total } }))
+        if (!r) return
+        if (!stillActive(h.sessionId)) {
+          show(null)
+          return
+        }
+        const draft = await readDraft(h.sessionId)
+        // A send or a switch while the draft was being read: that draft is the one sent (review A, 11-11).
+        if (!live()) return
+        if (!stillActive(h.sessionId)) {
+          show(null)
+          return
+        }
+        const at = draft.lastIndexOf(swap.markdown)
+        if (at < 0) {
+          // The article Markdown is gone from the draft: nothing left for this row to act on.
+          notify('warning', t('restoreEdited'))
+          show(null)
+          return
+        }
+        if (draft.indexOf(swap.markdown) !== at) {
+          // The same article is in the draft twice (pasted again): which one is this paste's is unknown.
+          notify('warning', t('restoreAmbiguous'))
+          show(h)
+          return
+        }
+        if (!(await host.composer.setDraft(h.sessionId, replaceRange(draft, { start: at, end: at + swap.markdown.length }, r.markdown)))) {
+          notify('warning', t('restoreEdited'))
+          show(h)
+          return
+        }
+        reportImages(r)
+        if (hint.get() === shown) leftover.set(r.countSkipped.length ? { sessionId: h.sessionId, images: r.countSkipped } : null)
+        void refreshDraft()
+        show({ ...h, mode: 'converted', html: cleaned.full, source: undefined, cleaned: undefined, swap: { markdown: r.markdown, original: swap.original } })
+      } catch {
+        if (!live()) return
+        show(h)
+        notify('error', t('restoreFailed'))
+      } finally {
+        running.delete(run)
+      }
+    }
+
+    /** 恢复全文 for a long paste: the full page is converted and saved; only once the new file is saved
+     *  does the entry switch to it (key, tail and length stay, so the send still finds its .txt). */
+    const restoreLong = async (l: LongPaste) => {
+      const cleaned = l.cleaned
+      if (!cleaned?.restorable || longRestoring.get()) return
+      const run = { sessionId: l.sessionId, cancelled: false }
+      running.add(run)
+      const live = () => !run.cancelled
+      longRestoring.set({ entry: l })
+      // The same paste made again meanwhile replaced this entry: savedAt tells the two apart.
+      const current = () => longPastes.get().find(x => sameLong(x, l) && x.savedAt === l.savedAt)
+      try {
+        const r = await render(cleaned.full, live, (done, total) => longRestoring.set({ entry: l, progress: { done, total } }))
+        if (!r || !current()) return
+        const path = await saveMarkdown(r.markdown)
+        const entry = current()
+        if (!live() || !entry) return
+        if (!path) {
+          notify('warning', t('restoreFailed'))
+          return
+        }
+        const updated: LongPaste = { ...entry, markdown: r.markdown, mdPath: path, images: r.images, cleaned: undefined }
+        setLongs(longPastes.get().map(x => (x === entry ? updated : x)))
+        reportImages(r)
+        // The 再下载 row is this paste's, or free; another paste's row stays.
+        const lo = leftover.get()
+        if (!lo || lo.long === longId(updated)) leftover.set(r.countSkipped.length ? { sessionId: l.sessionId, images: r.countSkipped, long: longId(updated) } : null)
+      } catch {
+        if (live()) notify('error', t('restoreFailed'))
+      } finally {
+        running.delete(run)
+        if (longRestoring.get()?.entry === l) longRestoring.set(null)
       }
     }
 
@@ -1010,25 +1184,33 @@ export default {
           return
         }
       }
-      if (isTooLarge(html)) {
-        notify('info', t('tooBig'))
-        return
-      }
+      // One entry point (0.3.0, U-BEH-5): raw ≤ 2 MB; a whole page becomes its article before the
+      // 512 KB / 20000-element limits; anything else is checked and converted as in 0.2.1.
+      let prepared: Prepared
       let shape
+      let source: string | Element
       try {
-        const doc = new DOMParser().parseFromString(html, 'text/html')
-        if (isTooLarge(html, doc)) {
+        prepared = prepareHtml(html, { mainContent: settings.get().main_content, parse: parseHtml })
+        if (prepared.kind === 'tooBig') {
           notify('info', t('tooBig'))
           return
         }
-        shape = pasteShape(doc, html)
+        // Whether to convert is decided on the paste as pasted, as in 0.2.1: cleaning changes what is
+        // converted, never whether (orchestrator ruling 2026-11-11, review B S1).
+        shape = pasteShape(prepared.doc, html)
+        source = conversionSource(prepared)
       } catch {
         return
       }
       const decision = pasteDecision(shape, settings.get().convert_mode)
       if (decision.action === 'none') return
       const long = plain.trim().length > DESKTOP_LONG_PASTE_CHARS
-      const next: Hint = { mode: 'offer', sessionId, html, plain, summary: describeSummary(shape.summary), ...(long ? { long } : {}) }
+      const cleaned: Cleaned | null = prepared.kind === 'whole'
+        ? { full: prepared.full, removedChars: prepared.removedChars, restorable: prepared.fullRestorable }
+        : null
+      const next: Hint = {
+        mode: 'offer', sessionId, html: prepared.target, source, plain, summary: describeSummary(shape.summary), ...(long ? { long } : {}), ...(cleaned ? { cleaned } : {})
+      }
       if (decision.action === 'auto') {
         // Let the core insert its plain text first, then replace it.
         ctx.setTimeout(() => void convert({ ...next, reason: decision.reason === 'always' ? undefined : decision.reason }, true), 0)
@@ -1069,6 +1251,14 @@ export default {
       if (document.visibilityState !== 'hidden') void refreshDraft()
     }, STRIP_REFRESH_MS)
 
+    /** 恢复全文, or (U-DEC-3: more than 20000 elements) a greyed button that says why and does nothing. */
+    const restoreControls = (restorable: boolean, onRestore: () => void) => restorable
+      ? [jsx(Button, { type: 'button', size: 'xs', variant: 'text', className: 'rp-link', onClick: onRestore, children: t('restoreFull') })]
+      : [
+          jsx(Button, { type: 'button', size: 'xs', variant: 'text', disabled: true, title: t('fullTooBig'), onClick: () => {}, children: t('restoreFull') }),
+          jsx('span', { children: t('fullTooBig') })
+        ]
+
     // ---- underside: 「转为 Markdown」 / 「已转换。撤销」 ----
     function Underside() {
       const h = useValue(hint)
@@ -1081,15 +1271,19 @@ export default {
           className: row,
           role: 'status',
           style: { ...LINE, color: 'var(--ui-accent)' },
-          children: busyText(p && p.total ? t('downloading', p.done, p.total) : t('converting'), t('enterSendsOriginal'))
+          children: h.restoring
+            ? restoringText(p)
+            : busyText(p && p.total ? t('downloading', p.done, p.total) : t('converting'), t('enterSendsOriginal'))
         })
       }
       if (h.mode === 'converted') {
+        const c = h.cleaned
         return jsxs('div', {
           className: row,
           style: LINE,
           children: [
-            jsx('span', { children: h.reason ? t('autoConverted') : t('converted') }),
+            jsx('span', { children: c ? t('cleanedReason', c.removedChars) : h.reason ? t('autoConverted') : t('converted') }),
+            ...(c ? restoreControls(c.restorable, () => { backToComposer(); void restoreFull(h) }) : []),
             jsx(Button, { type: 'button', size: 'xs', variant: 'text', onClick: () => { backToComposer(); void undo(h) }, children: t('undo') })
           ]
         })
@@ -1229,9 +1423,20 @@ export default {
     function LongRow() {
       const all = useValue(longPastes)
       const focused = useValue(host.state.focusedSessionId)
+      const restoring = useValue(longRestoring)
       const mine = all.filter(l => l.sessionId === (focused ?? 'new') && !l.hidden)
       if (!mine.length) return null
       const row = 'flex items-center gap-2 px-1 py-0.5 text-xs text-(--ui-text-tertiary)'
+      const cleanedParts = (l: LongPaste) => {
+        if (!l.cleaned) return []
+        if (restoring && sameLong(restoring.entry, l)) {
+          return [jsx('span', { role: 'status', style: { color: 'var(--ui-accent)' }, children: restoringText(restoring.progress) })]
+        }
+        const reason = jsx('span', { children: t('cleanedReason', l.cleaned.removedChars) })
+        // One long restore at a time: the other rows offer theirs once it is done.
+        if (restoring) return [reason]
+        return [reason, ...restoreControls(l.cleaned.restorable, () => { backToComposer(); void restoreLong(l) })]
+      }
       return jsxs('div', {
         style: LINE,
         children: mine.map(l =>
@@ -1239,6 +1444,7 @@ export default {
             className: row,
             children: [
               jsx('span', { children: t('longPaste', l.chars, l.images) }),
+              ...cleanedParts(l),
               jsx(Button, { type: 'button',
                 size: 'xs',
                 variant: 'text',
@@ -1265,7 +1471,7 @@ export default {
               jsx(Button, { type: 'button',
                 size: 'xs',
                 variant: 'text',
-                onClick: () => { setLongs(longPastes.get().map(x => (x === l ? { ...x, hidden: true } : x))); backToComposer() },
+                onClick: () => { setLongs(longPastes.get().map(x => (x === l ? { ...x, hidden: true, cleaned: undefined } : x))); backToComposer() },
                 children: t('collapse')
               })
             ]
@@ -1490,6 +1696,12 @@ export default {
                       children: t(CONVERT_MODE_LABEL[mode])
                     }, mode))
                 })
+              }),
+              jsx(ToggleRow, {
+                checked: s.main_content,
+                label: t('mainContent'),
+                description: t('mainContentHelp'),
+                onChange: (on: boolean) => updateSettings({ main_content: on })
               }),
               jsx(ToggleRow, {
                 checked: s.limit_images,
