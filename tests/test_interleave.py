@@ -541,10 +541,12 @@ def test_sent_labels_leave_extra_images_at_the_end(shape):
 
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: s.name)
-def test_more_sent_labels_than_images_changes_nothing(shape):
+def test_more_sent_labels_than_images_moves_nothing_but_strips_the_marks(shape):
     body = f"{S}[截图 1]{S} {S}[截图 2]{S}"
     request = shape.request(hermes_text(body, [P1]), [shape.image("img1")])
-    assert interleave.rewrite_request(request) is None
+    content = last_user_content(shape, interleave.rewrite_request(request))
+    assert kinds(shape, content) == ["text", "img1"], "the image stays where Hermes put it"
+    assert content[0]["text"] == hermes_text("[截图 1] [截图 2]", [P1])
 
 
 def test_plain_bracket_text_is_not_a_label():
@@ -566,11 +568,13 @@ def count_token(n):
 
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: s.name)
-def test_a_dropped_image_changes_nothing_instead_of_shifting_labels(shape):
+def test_a_dropped_image_moves_nothing_instead_of_shifting_labels(shape):
     # Desktop sent 3 images; Hermes could not read the first and dropped its hint and block.
     body = f"a {S}[截图 1]{S} b {S}[截图 2]{S}{count_token(3)}"
     request = shape.request(hermes_text(body, [P2, P3]), [shape.image("img2"), shape.image("plus")])
-    assert interleave.rewrite_request(request) is None
+    content = last_user_content(shape, interleave.rewrite_request(request))
+    assert kinds(shape, content) == ["text", "img2", "plus"], "no image moves"
+    assert content[0]["text"] == hermes_text("a [截图 1] b [截图 2]", [P2, P3]), "but no marker reaches the model"
 
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: s.name)
@@ -591,9 +595,11 @@ def test_labels_inside_appended_context_are_not_bindings():
     assert kinds(OpenAIChat, content) == ["text", "img1", "text", "plus"]
 
 
-def test_text_mode_count_mismatch_changes_nothing():
+def test_text_mode_count_mismatch_moves_nothing_but_strips_the_marks():
     body = f"## 标题\n{S}[截图 1]{S}\n{S}[截图 2]{S}{count_token(3)}"
-    assert interleave.rewrite_request(text_request(f"{TUI}\n\n{TUI.replace(U1, U2)}\n\n{body}")) is None
+    text = f"{TUI}\n\n{TUI.replace(U1, U2)}\n\n"
+    out = interleave.rewrite_request(text_request(text + body))["messages"][-1]["content"]
+    assert out == text + "## 标题\n[截图 1]\n[截图 2]"
 
 
 def test_review_text_mode_with_cache_marker_reads_the_same_as_the_plain_string():
@@ -611,3 +617,95 @@ def test_review_text_mode_with_cache_marker_reads_the_same_as_the_plain_string()
     assert a is not None and b is not None
     assert b["messages"][0]["content"][0]["text"] == a["messages"][0]["content"]
     assert b["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+# ---- 0.3.1 P8: every pass-through path still strips the plugin's invisible marks ----
+
+def _no_marks(text):
+    return S not in text and not any(0xE0000 <= ord(c) <= 0xE007F for c in text)
+
+
+def test_p8_history_turn_without_images_loses_the_marks():
+    text = f"看 {S}[截图 1]{S}{count_token(1)}"
+    out = interleave.rewrite_request({"messages": [{"role": "user", "content": text}]})
+    assert out["messages"][0]["content"] == "看 [截图 1]"
+
+
+def test_p8_history_turn_with_a_cache_marker_loses_the_marks_and_keeps_the_marker():
+    block = {"type": "text", "text": f"看 {S}[截图 1]{S}{count_token(1)}", "cache_control": {"type": "ephemeral"}}
+    out = interleave.rewrite_request({"messages": [{"role": "user", "content": [block]}]})
+    assert out["messages"][0]["content"] == [{"type": "text", "text": "看 [截图 1]", "cache_control": {"type": "ephemeral"}}]
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: s.name)
+def test_p8_count_mismatch_from_the_repro(shape):
+    text = f"看 {S}[截图 1]{S} 和 {S}[截图 2]{S}{count_token(2)}\n\n[Image attached at: /a.png]"
+    request = shape.request(text, [shape.image("img1")])
+    original = copy.deepcopy(request)
+    content = last_user_content(shape, interleave.rewrite_request(request))
+    assert kinds(shape, content) == ["text", "img1"]
+    assert content[0]["text"] == "看 [截图 1] 和 [截图 2]\n\n[Image attached at: /a.png]"
+    assert request == original, "the input request is never mutated"
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: s.name)
+def test_p8_unknown_block_type_still_strips_the_text_blocks(shape):
+    request = shape.request(hermes_text(f"x {S}[截图 1]{S}{count_token(1)}", [P1]), [shape.image("img1")])
+    last_user_content(shape, request).append({"type": "document", "source": "s"})
+    content = last_user_content(shape, interleave.rewrite_request(request))
+    assert [b["type"] for b in content][-1] == "document" and len(content) == 3
+    assert all(_no_marks(b["text"]) for b in content if "text" in b)
+
+
+def test_p8_plain_messages_are_still_left_alone():
+    request = OpenAIChat.request(hermes_text("hi", [P1]), [OpenAIChat.image("img1")])
+    assert interleave.rewrite_request(request) is None
+    assert interleave.rewrite_request({"messages": [{"role": "user", "content": "plain [截图 1]"}]}) is None
+
+
+def test_p8_assistant_and_tool_results_are_not_touched():
+    text = f"{S}[截图 1]{S}"
+    request = {"messages": [{"role": "assistant", "content": text},
+                            {"role": "user", "content": [{"type": "tool_result", "content": text}]}]}
+    assert interleave.rewrite_request(request) is None
+
+
+def test_p8_on_llm_request_reports_a_strip_only_rewrite(caplog):
+    request = {"messages": [{"role": "user", "content": f"看 {S}[截图 1]{S}"}]}
+    with caplog.at_level(logging.INFO, logger=interleave.__name__):
+        out = interleave.on_llm_request(request=request, original_request=request, provider="p")
+    assert out["request"]["messages"][0]["content"] == "看 [截图 1]"
+    assert out["reason"] == "stripped invisible markers"
+    assert "rich-paste stripped invisible markers" in caplog.text
+
+
+# review 11-16: only the plugin's own forms go, and only in the user's own text.
+
+ENGLAND = "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F"  # a flag made of tag characters
+
+
+@pytest.mark.parametrize("text", [
+    f"a{S}b invisible separator in math",
+    f"x{S}y\n\n--- Attached Context ---\n\nfile with {S} inside",
+    f"flag {ENGLAND}",
+])
+def test_p8_text_without_plugin_marks_is_left_alone(text):
+    assert interleave.rewrite_request({"messages": [{"role": "user", "content": text}]}) is None
+
+
+def test_p8_marks_inside_attached_context_are_kept_and_the_users_own_go():
+    footer = f"\n\n--- Attached Context ---\n\n📄 old.txt\n旧 {S}[截图 7]{S}{count_token(1)} 和 a{S}b"
+    text = f"看 {S}[截图 1]{S} 和 c{S}d{count_token(1)}" + footer
+    out = interleave.rewrite_request({"messages": [{"role": "user", "content": text}]})
+    assert out["messages"][0]["content"] == f"看 [截图 1] 和 c{S}d" + footer
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: s.name)
+def test_p8_interleaving_keeps_a_users_own_separator_and_the_attached_context(shape):
+    footer = f"\n\n--- Attached Context ---\n\nfile {S}[截图 9]{S} x{S}y"
+    body = f"a{S}b {S}[截图 1]{S} c{count_token(1)}" + footer
+    request = shape.request(hermes_text(body, [P1]), [shape.image("img1")])
+    content = last_user_content(shape, interleave.rewrite_request(request))
+    assert kinds(shape, content) == ["text", "img1", "text"]
+    assert content[0]["text"] == f"a{S}b [截图 1]"
+    assert content[2]["text"] == " c" + footer

@@ -9,7 +9,8 @@ belongs; this module moves each image block right after its marker.
 
 Only the outgoing request is rewritten. Nothing here touches session history.
 ``rewrite_request`` returns ``None`` whenever it is not sure, which tells the
-Hermes middleware chain "leave the request unchanged".
+Hermes middleware chain "leave the request unchanged"; the one change it still makes
+then is taking out the plugin's invisible marks (0.3.1 P8).
 """
 
 from __future__ import annotations
@@ -115,7 +116,12 @@ def _expected_count(own: str) -> Optional[int]:
 
 
 def _strip_tokens(text: str) -> str:
-    return COUNT_RE.sub("", text).replace(SENT_MARK, "")
+    """The plugin's own invisible forms out of the user's own text: the count token goes, a sent label
+    keeps its readable "[…]". Any other U+2063 (the user's, or inside a file Hermes appended after the
+    context footer) is left as it is (review 11-16)."""
+    footer = _CONTEXT_FOOTER_RE.search(text)
+    own, rest = (text[:footer.start()], text[footer.start():]) if footer else (text, "")
+    return SENT_RE.sub(lambda m: f"[{m.group(1)}]", COUNT_RE.sub("", own)) + rest
 
 
 def _bind(body: str, paths: list[str]) -> Optional[list[tuple[int, int]]]:
@@ -193,7 +199,35 @@ def _rewrite(request: Any) -> Optional[tuple[dict, int, str]]:
 
 
 def _rewrite_content(content: Any, key: str) -> Optional[tuple[Any, int, str]]:
-    """(new content, images placed, shape) for one user message, or ``None`` to leave it."""
+    """(new content, images placed, shape) for one user message, or ``None`` to leave it. When no image
+    can be placed, the plugin's invisible marks are still taken out (0.3.1 P8): a turn whose images
+    Hermes dropped, or an earlier turn resent without them, must not show the model U+2063 and tag
+    characters. Labels stay readable ("[截图 1]"); nothing moves."""
+    result = _interleave_content(content, key)
+    return result if result is not None else _strip_only(content)
+
+
+def _strip_only(content: Any) -> Optional[tuple[Any, int, str]]:
+    """``content`` with the invisible marks removed from every text, or ``None`` when it has none."""
+    if isinstance(content, str):
+        stripped = _strip_tokens(content)
+        return None if stripped == content else (stripped, 0, "text")
+    if not isinstance(content, list):
+        return None
+    changed = False
+    new_content: list = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") in TEXT_TYPES and isinstance(block.get("text"), str):
+            stripped = _strip_tokens(block["text"])
+            if stripped != block["text"]:
+                block = {**block, "text": stripped}
+                changed = True
+        new_content.append(block)
+    return (new_content, 0, "text") if changed else None
+
+
+def _interleave_content(content: Any, key: str) -> Optional[tuple[Any, int, str]]:
+    """(new content, images placed, shape) when images can be placed by their markers, else ``None``."""
     if isinstance(content, str):
         rewritten = _rewrite_text_mode(content)
         if rewritten is None:
@@ -343,5 +377,8 @@ def on_llm_request(**kwargs: Any) -> Optional[dict]:
         logger.debug("rich-paste: pass through (no image marker matched an image block)")
         return None
     new_request, count, shape = result
+    if count == 0:
+        logger.info("rich-paste stripped invisible markers (no image placed)")
+        return {"request": new_request, "source": SOURCE, "reason": "stripped invisible markers"}
     logger.info("rich-paste interleaved %d images (shape=%s)", count, shape)
     return {"request": new_request, "source": SOURCE, "reason": f"interleaved {count} images"}

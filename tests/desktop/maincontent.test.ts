@@ -310,8 +310,6 @@ test('QA16 more than 20000 elements is too big before rule K and Readability (wh
   const res = prepareHtml(page(MAX_HTML_ELEMENTS + 1), { mainContent: true, parse }, { Readability: class { constructor() { readabilityRan = true } parse() { return null } } as never })
   assert.equal(res.kind, 'tooBig')
   assert.equal(readabilityRan, false, 'Readability never runs')
-  // Every accepted page can be restored in full (U-DEC-3 as narrowed by QA16).
-  assert.equal((prepareHtml(WHOLE, { mainContent: true, parse }) as { fullRestorable: boolean }).fullRestorable, true)
 })
 
 test('QA16 Readability is told the same element limit (maxElemsToParse)', () => {

@@ -150,7 +150,7 @@ test('dogfood 11-10: Esc dismisses the hint; typing and time do not', async () =
   plugin.register(ctx)
   paste(listeners, { 'text/html': HTML, 'text/plain': PLAIN })
   assert.ok(regs.hint.render())
-  listeners.keydown.forEach(fn => fn({ key: 'Escape' }))
+  listeners.keydown.forEach(fn => fn({ key: 'Escape', target: editor })) // 0.3.1 D6: typed in the composer
   assert.equal(regs.hint.render(), null)
   paste(listeners, { 'text/html': HTML, 'text/plain': PLAIN })
   for (let i = 0; i < 50; i++) listeners.input.forEach(fn => fn({ target: { isContentEditable: true }, inputType: 'insertText', data: 'a' }))
@@ -317,7 +317,8 @@ test('review 11-08 (B2): 撤销 puts the pasted text back and keeps what was typ
   await find(regs.hint.render(), byText('撤销')).props.onClick()
   await tick()
   assert.equal(mock.composer.draft, edited)
-  assert.ok(callsOf('notify').some(c => /没有撤销/.test(c.args[0].message)))
+  // 0.3.1 D9: the row keeps the reason (it used to be a toast and the row went).
+  assert.ok(find(regs.hint.render(), (n: any) => n.props?.role === 'alert' && /没有撤销/.test(n.props.children)))
   mock.composer.draft = ''
 })
 
@@ -993,7 +994,8 @@ test('dogfood 11-07: images download one by one; the row counts them and a bar r
   await tick(5)
   assert.equal(gates.length, 3, 'one request per image')
   assert.ok(gates.every(g => g.body.urls.length === 1))
-  assert.equal(gates.filter(g => g.body.cleanup.auto_delete !== false).length, 1, 'cache cleanup runs once, not per image')
+  // 0.3.1 D13: every request carries the user's setting; the backend throttles the cleanup itself.
+  assert.equal(gates.filter(g => g.body.cleanup.auto_delete === true).length, gates.length, 'each request says auto delete is on')
   assert.match(rowText(regs.hint.render()), /正在下载图片 0\/3/)
   assert.ok(regs['busy-bar'].render(), 'bar while busy')
   gates[0].open()
@@ -1829,7 +1831,7 @@ test('0.3.0 QA5 review A:B1: a send while 恢复全文 reads the draft keeps the
   mock.composer.draft = ''
 })
 
-test('0.3.0 QA5 review A: the same article pasted again during 恢复全文 — neither copy is overwritten; 撤销 undoes its own paste', async () => {
+test('0.3.0 QA5 review A: the same article pasted again during 恢复全文 — neither copy is overwritten, by 恢复全文 or 撤销 (0.3.1 D9)', async () => {
   const { gates, handler } = gatedBackend()
   const { ctx, regs, listeners, store } = makeCtx(handler)
   delete store.convert_mode
@@ -1858,9 +1860,16 @@ test('0.3.0 QA5 review A: the same article pasted again during 恢复全文 — 
   assert.equal(mock.composer.draft, `${article}\n${article}`, 'neither copy is replaced by the full page')
   assert.equal(callsOf('setDraft').length, 0)
   assert.ok(callsOf('notify').some(c => c.args[0].message === '输入框里有两份相同的正文，分不清是哪一份，没有恢复全文'))
-  find(regs.hint.render(), byText('撤销')).props.onClick()
+  // 0.3.1 D4: each paste keeps its own row; the second one is the second paste's.
+  const undos: any[] = []
+  const collect = (n: any): void => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) return n.forEach(collect); if (n.props?.children === '撤销') undos.push(n); collect(n.props?.children) }
+  collect(regs.hint.render())
+  assert.equal(undos.length, 2)
+  undos[1].props.onClick()
   await tick(20)
-  assert.equal(mock.composer.draft, `${article}\n${plainB}`, 'the second paste\'s 撤销 gives back its own text')
+  // 0.3.1 D9: the same Markdown twice, so 撤销 does not guess which copy is its own.
+  assert.equal(mock.composer.draft, `${article}\n${article}`, 'neither copy is undone')
+  assert.ok(find(regs.hint.render(), (n: any) => n.props?.role === 'alert' && n.props.children === '输入框里有两份相同的转换内容，分不清是哪一份，没有撤销'))
   mock.composer.draft = ''
 })
 
@@ -1909,12 +1918,22 @@ test('0.3.0 QA5 (ruling 21:4x, review A incremental B2): two identical articles 
   await tick(40)
   assert.equal(mock.composer.draft, `${article}\n${article}`, 'the same Markdown twice')
   mock.calls.length = 0
-  find(regs['more-images'].render(), byText('再下载 1 张')).props.onClick()
+  // 0.3.1 D7: each paste keeps its own 再下载 row; the second row is the second paste's.
+  const more = () => { const out: any[] = []; const walk = (n: any): void => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) return n.forEach(walk); if (n.props?.children === '再下载 1 张') out.push(n); walk(n.props?.children) }; walk(regs['more-images'].render()); return out }
+  assert.equal(more().length, 2)
+  more()[1].props.onClick()
   await tick(40)
   assert.equal(mock.composer.draft, `${article}\n${article}`, 'neither copy changed')
   assert.equal(callsOf('setDraft').length, 0)
   assert.ok(callsOf('notify').some(c => c.args[0].message === '输入框里的转换内容对不上，没有改动；撤销和恢复全文已停用'))
   assert.equal(regs.hint.render(), null, 'no 撤销 or 恢复全文 left to land on the first copy')
+  // The first paste's row (its 撤销 row is gone) finds its link twice: it changes nothing either.
+  assert.equal(more().length, 1)
+  mock.calls.length = 0
+  more()[0].props.onClick()
+  await tick(40)
+  assert.equal(mock.composer.draft, `${article}\n${article}`, 'still neither copy changed')
+  assert.equal(callsOf('setDraft').length, 0)
   assert.equal(regs['more-images'].render(), null)
   mock.composer.draft = ''
 })

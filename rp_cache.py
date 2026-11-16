@@ -30,9 +30,11 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import stat
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -42,9 +44,9 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 CONCURRENCY = 4
-TIMEOUT_SECONDS = 15
+TIMEOUT_SECONDS = 15  # total wall-clock cap per image: DNS, every redirect hop, TLS and every read (0.3.1 P3)
 CHUNK = 64 * 1024
-SNIFF_BYTES = 16
+SNIFF_BYTES = 64  # enough for an AVIF ftyp box with its compatible brands
 DEFAULT_KEEP_DAYS = 7
 # Backend hard caps (review F2): the Desktop setting "unlimited" means these.
 MAX_IMAGES_PER_REQUEST = 50
@@ -68,9 +70,14 @@ UNSUPPORTED = "unsupported_url"
 NOT_IMAGE = "not_image"
 HTTP_ERROR = "http_error"
 NETWORK = "network_error"
+TIMEOUT = "timeout"  # the image did not arrive within its total time cap (0.3.1 P3)
+NOT_RESOLVED = f"{NETWORK}:host_not_resolved"  # this machine could not look the host up, proxy or not (0.3.1 P6)
+PROXY_NOT_RESOLVED = f"{NETWORK}:proxy_not_resolved"  # the configured proxy's own name did not resolve
 BAD_DATA = "bad_data_url"
 UNSAFE_CACHE = "cache_dir_unsafe"  # cache directory unusable: a link, someone else's, writable by others (F3)
 BLOCKED = "blocked_address"  # host resolves to loopback / private / link-local / ... (review F2)
+DECODE_FAILED = "decode_failed"  # an image that has to be converted (AVIF) and could not be (0.3.1 P2)
+MAX_CONVERT_PIXELS = 50_000_000  # a downloaded AVIF bigger than this (about 8K x 6K) is too_large, not decoded
 
 
 def hermes_home() -> Path:
@@ -130,6 +137,17 @@ def sniff_image_ext(head: bytes) -> Optional[str]:
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "webp"
     return None
+
+
+def _is_avif(head: bytes) -> bool:
+    """AVIF by magic bytes (0.3.1 P2): an ISO-BMFF ``ftyp`` box whose major or a compatible brand is
+    ``avif`` / ``avis``. HEIC shares the box but not the brands."""
+    if len(head) < 16 or head[4:8] != b"ftyp":
+        return False
+    size = int.from_bytes(head[:4], "big")
+    end = min(size, len(head)) if size >= 16 else len(head)
+    brands = [head[8:12]] + [head[i:i + 4] for i in range(16, end - 3, 4)]
+    return any(brand in (b"avif", b"avis") for brand in brands)
 
 
 def _positive(value: Any) -> Optional[float]:
@@ -228,10 +246,117 @@ def _write_file(day: Path, out: Path, data: bytes) -> None:
         raise
 
 
+_TAIL_BYTES = 4096
+_PADDING = b"\x00\r\n\t "  # some encoders pad after the end marker
+
+
+def _png_complete(handle, size: int) -> bool:
+    """The chunk chain runs from the signature to an IEND chunk that ends the file (lengths only, no
+    pixel data read)."""
+    position = 8
+    while position + 12 <= size:
+        handle.seek(position)
+        header = handle.read(8)
+        length = int.from_bytes(header[:4], "big")
+        position += 12 + length
+        if header[4:8] == b"IEND":
+            return position <= size
+    return False
+
+
+def _gif_complete(data: bytes) -> bool:
+    """Walk the blocks (sub-block lengths only) to the 0x3B trailer; only padding may follow it. A 0x3B
+    inside image data is not mistaken for the trailer (re-review 11-16)."""
+    size = len(data)
+    if size < 13:
+        return False
+    position = 13
+    if data[10] & 0x80:  # global colour table
+        position += 3 << ((data[10] & 7) + 1)
+    while position < size:
+        block = data[position]
+        if block == 0x3B:
+            return not data[position + 1:].strip(_PADDING)
+        if block == 0x21:  # extension: introducer, label, sub-blocks
+            position += 2
+        elif block == 0x2C:  # image: descriptor, optional local colour table, LZW code size, sub-blocks
+            if position + 10 > size:
+                return False
+            flags = data[position + 9]
+            position += 10 + ((3 << ((flags & 7) + 1)) if flags & 0x80 else 0) + 1
+        else:
+            return False
+        while True:
+            if position >= size:
+                return False
+            length = data[position]
+            position += 1 + length
+            if length == 0:
+                break
+    return False
+
+
+def _jpeg_scan_start(handle, size: int) -> Optional[int]:
+    """Offset just past the first SOS segment, walking segment lengths from SOI (headers only); ``None``
+    when the headers are cut short, so a cut right after an EXIF thumbnail's own FFD9 is caught."""
+    position = 2
+    while position + 4 <= size:
+        handle.seek(position)
+        marker = handle.read(4)
+        if marker[0] != 0xFF:
+            return None
+        code = marker[1]
+        if code == 0xFF:  # fill byte
+            position += 1
+            continue
+        if code == 0x01 or 0xD0 <= code <= 0xD7:  # markers without a length
+            position += 2
+            continue
+        length = int.from_bytes(marker[2:4], "big")
+        if code in (0xD8, 0xD9) or length < 2:
+            return None
+        position += 2 + length
+        if code == 0xDA:
+            return position if position <= size else None
+    return None
+
+
+def _complete(path: Path, ext: str) -> bool:
+    """True when ``path`` is a whole file of the type its extension names (0.3.1 P1: a cut-off download
+    kept by an older version is never handed out again). A structural check, never a decode (review
+    11-16): PNG's chunk chain reaches IEND; a JPEG's segments reach SOS and the file then ends with FFD9
+    (padding allowed; an MPO cut right after its first, complete picture passes, being a whole JPEG); a
+    GIF's blocks reach the trailer; WebP's RIFF size matches the file. (A converted SVG or AVIF is
+    cached as PNG.)"""
+    try:
+        with open(path, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            head = handle.read(SNIFF_BYTES)
+            if sniff_image_ext(head) != ext:
+                return False
+            if ext == "png":
+                return _png_complete(handle, size)
+            if ext == "webp":
+                riff = int.from_bytes(head[4:8], "little")
+                return size in (riff + 8, riff + 9)  # an odd-sized body is followed by one pad byte
+            if ext == "gif":
+                handle.seek(0)
+                return _gif_complete(handle.read())
+            scan = _jpeg_scan_start(handle, size)
+            if scan is None:
+                return False
+            handle.seek(max(scan, size - _TAIL_BYTES))
+            return handle.read().rstrip(_PADDING).endswith(b"\xff\xd9")
+    except OSError:
+        return False
+
+
 def _existing(day: Path, stem: str) -> Optional[Path]:
+    """A cached copy to reuse: a plain file that is complete (``_complete``). A broken one is left for
+    the new download to replace (not deleted here, so a concurrent download's file is never lost)."""
     for ext in IMAGE_EXTS:
         candidate = day / f"{stem}.{ext}"
-        if _plain_file(candidate):
+        if _plain_file(candidate) and _complete(candidate, ext):
             return candidate
     return None
 
@@ -259,6 +384,31 @@ def cleanup(cache_dir: Optional[str], days: Any = DEFAULT_KEEP_DAYS, *, now: Opt
             shutil.rmtree(entry, ignore_errors=True)
             removed += 1
     return removed
+
+
+CLEANUP_EVERY_SECONDS = 3600
+_LAST_CLEANUP: dict = {}  # cache root -> time of the last automatic cleanup (this process)
+_CLEANUP_LOCK = threading.Lock()
+
+
+def auto_cleanup(cache_dir: Optional[str], settings: Any, *, now: Optional[float] = None) -> Optional[int]:
+    """The automatic cleanup every cache-writing call runs (0.3.1 P4): ``settings`` is the client's
+    ``{"auto_delete", "days"}``; only a dict whose ``auto_delete`` is true cleans (``cleanup`` rules and
+    ``days``). At most once per ``CLEANUP_EVERY_SECONDS`` per cache directory. Returns how many day
+    directories went, or ``None`` when it did not run. Never raises for a cache it cannot clean."""
+    if not isinstance(settings, dict) or settings.get("auto_delete") is not True:
+        return None
+    now = time.time() if now is None else now
+    key = os.path.realpath(cache_root(cache_dir))
+    with _CLEANUP_LOCK:
+        last = _LAST_CLEANUP.get(key)
+        if last is not None and 0 <= now - last < CLEANUP_EVERY_SECONDS:
+            return None
+        _LAST_CLEANUP[key] = now
+    try:
+        return cleanup(cache_dir, settings.get("days"), now=now)
+    except OSError:
+        return None
 
 
 def cache_stats(cache_dir: Optional[str]) -> dict:
@@ -360,9 +510,29 @@ def _svg_to_png(part: Path, day: Path, stem: str) -> Optional[dict]:
     return _ok(final)
 
 
-def _finish(part: Path, head: bytes, day: Path, stem: str) -> dict:
+def _avif_to_png(part: Path, day: Path, stem: str, max_bytes: Optional[int]) -> dict:
+    """An AVIF download as ``<stem>.png`` through the same Pillow path as ``to_png`` (0.3.1 P2)."""
+    final = day / f"{stem}.png"
+    try:
+        _encode_png(part.read_bytes(), day, final, max_pixels=MAX_CONVERT_PIXELS)
+    except _TooLarge:
+        return _fail(TOO_LARGE)
+    except Exception:  # noqa: BLE001 - no Pillow, no AVIF codec, or a broken file: this image's failure
+        return _fail(DECODE_FAILED)
+    if max_bytes is not None and final.stat().st_size > max_bytes:
+        final.unlink(missing_ok=True)  # the cache-hit rule would refuse it anyway
+        return _fail(TOO_LARGE)
+    return _ok(final)
+
+
+def _finish(part: Path, head: bytes, day: Path, stem: str, max_bytes: Optional[int] = None) -> dict:
     """Sniff the downloaded ``.part`` file; keep it as ``<stem>.<ext>`` or delete it."""
     ext = sniff_image_ext(head)
+    if ext is None and _is_avif(head):
+        try:
+            return _avif_to_png(part, day, stem, max_bytes)
+        finally:
+            part.unlink(missing_ok=True)
     if ext is None:
         try:
             result = _svg_to_png(part, day, stem)
@@ -400,7 +570,7 @@ def _fetch_data_url(url: str, day: Path, stem: str, max_bytes: Optional[int]) ->
     except BaseException:
         part.unlink(missing_ok=True)
         raise
-    return _finish(part, data[:SNIFF_BYTES], day, stem)
+    return _finish(part, data[:SNIFF_BYTES], day, stem, max_bytes)
 
 
 class _TooLarge(Exception):
@@ -413,6 +583,8 @@ class _TooLarge(Exception):
 # second lookup, so DNS rebinding between check and connect does not get through). Through an HTTP(S)
 # proxy the connection is to the proxy, so the URL's host is resolved and checked here before the request
 # is handed over; the proxy then resolves it again itself, and that second lookup is not ours to check.
+# A host this machine cannot resolve is therefore never handed to the proxy either (NOT_RESOLVED): behind a
+# proxy that is the only way out, local DNS still has to work (0.3.1 P6; the address check is not relaxed).
 # Redirects are followed by urllib, but each hop is a new request through the same handlers.
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -462,30 +634,119 @@ def _resolve(host: str, port: int) -> list:
     return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
 
 
-def _checked_addresses(host: str, port: int) -> list:
-    """getaddrinfo-style entries for ``host``; raises ``_Refused`` when any of them is blocked."""
-    literal = _literal_ip(host)
-    if literal is not None:
-        if _addr_blocked(literal, from_dns=False):
-            raise _Refused(f"refused address: {host}")
-        if literal.version == 4:
-            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(literal), port))]
-        return [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(literal), port, 0, 0))]
-    infos = _resolve(host, port)
-    if not infos:
-        raise OSError(f"no address for {host}")
-    for info in infos:
-        if _addr_blocked(ipaddress.ip_address(info[4][0]), from_dns=True):
-            raise _Refused(f"refused address for {host}: {info[4][0]}")
-    return infos
+# ---- 0.3.1 P3: one wall-clock cap per image ----
+# ``_fetch_http`` sets a deadline for the thread doing the download. Every blocking step of that download
+# then gets only the time that is left: each socket operation sets its timeout to the remaining time first
+# (``_CappedSocket`` for the TCP socket, ``_CappedSSLSocket`` for TLS, including the handshake), and the
+# host-name lookup, which no socket timeout covers, runs in a helper thread that is waited on only that long.
+# A server that drips one byte at a time therefore cannot hold a download open past the cap.
+
+_CAP = threading.local()
+# Lookup threads alive at once (review 11-16). A lookup that outlives its image keeps its slot until the
+# resolver returns, so a stuck resolver ends with this many threads, not one per URL; with no slot free
+# the image fails at once as ``timeout``.
+MAX_DNS_THREADS = 16
+_DNS_SLOTS = threading.BoundedSemaphore(MAX_DNS_THREADS)
 
 
-def _guarded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):
-    """``socket.create_connection`` that connects only to addresses ``_checked_addresses`` let through."""
-    host, port = address[0], address[1]
+def _time_left() -> Optional[float]:
+    """Seconds left for this thread's download; ``None`` outside one. Raises TimeoutError when none is left."""
+    deadline = getattr(_CAP, "deadline", None)
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("image download exceeded its time cap")
+    return left
+
+
+def _within_cap(call):
+    """``call()``, given up on (TimeoutError) when this thread's download runs out of time. Used for the
+    blocking DNS lookup: the lookup thread is left to finish on its own (daemon; its answer is dropped)."""
+    left = _time_left()
+    if left is None:
+        return call()
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise TimeoutError("too many host name lookups still running")
+    box: dict = {}
+    done = threading.Event()
+
+    def run():
+        try:
+            box["value"] = call()
+        except BaseException as exc:  # noqa: BLE001 - handed back to the waiting thread
+            box["error"] = exc
+        finally:
+            _DNS_SLOTS.release()
+            done.set()
+
+    try:
+        threading.Thread(target=run, name="rich-paste-dns", daemon=True).start()
+    except RuntimeError as exc:  # "can't start new thread": this image's failure, not the request's
+        _DNS_SLOTS.release()
+        raise TimeoutError("could not start a host name lookup") from exc
+    except BaseException:
+        _DNS_SLOTS.release()
+        raise
+    if not done.wait(left):
+        raise TimeoutError("host name lookup exceeded the image's time cap")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+class _CapMixin:
+    def _rp_arm(self) -> None:
+        left = _time_left()
+        if left is not None:
+            socket.socket.settimeout(self, left)
+
+    def connect(self, *args):
+        self._rp_arm()
+        return super().connect(*args)
+
+    def recv(self, *args):
+        self._rp_arm()
+        return super().recv(*args)
+
+    def recv_into(self, *args):
+        self._rp_arm()
+        return super().recv_into(*args)
+
+    def send(self, *args):
+        self._rp_arm()
+        return super().send(*args)
+
+    def sendall(self, *args):
+        self._rp_arm()
+        return super().sendall(*args)
+
+
+class _CappedSocket(_CapMixin, socket.socket):
+    """A TCP socket whose every operation gets only the time left of the current image's cap."""
+
+
+class _CappedSSLSocket(_CapMixin, ssl.SSLSocket):
+    """The TLS socket made from it; ``read``/``write`` and the handshake are capped as well."""
+
+    def read(self, *args):
+        self._rp_arm()
+        return super().read(*args)
+
+    def write(self, *args):
+        self._rp_arm()
+        return super().write(*args)
+
+    def do_handshake(self, *args):
+        self._rp_arm()
+        return super().do_handshake(*args)
+
+
+def _open_socket(infos: list, host: str, timeout, source_address) -> socket.socket:
+    """Connect to the first address in ``infos`` that answers, with a capped socket."""
     error: Optional[OSError] = None
-    for family, kind, proto, _canon, sockaddr in _checked_addresses(host, port):
-        sock = socket.socket(family, kind, proto)
+    for family, kind, proto, _canon, sockaddr in infos:
+        sock = _CappedSocket(family, kind, proto)
         try:
             if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
                 sock.settimeout(timeout)
@@ -499,18 +760,62 @@ def _guarded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, 
     raise error or OSError(f"could not connect to {host}")
 
 
+class _ProxyUnresolved(OSError):
+    """The proxy's own host name did not resolve; reported as ``PROXY_NOT_RESOLVED``."""
+
+
+def _resolve_proxy(host: str, port: int) -> list:
+    return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+
+
+def _capped_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):
+    """The connection to a proxy: no address check (a local proxy such as Clash is fine), but the same cap."""
+    host, port = address[0], address[1]
+    try:
+        infos = _within_cap(lambda: _resolve_proxy(host, port))
+    except socket.gaierror as exc:
+        raise _ProxyUnresolved(f"proxy host {host} could not be resolved: {exc}") from exc
+    if not infos:
+        raise OSError(f"no address for {host}")
+    return _open_socket(infos, host, timeout, source_address)
+
+
+def _checked_addresses(host: str, port: int) -> list:
+    """getaddrinfo-style entries for ``host``; raises ``_Refused`` when any of them is blocked."""
+    literal = _literal_ip(host)
+    if literal is not None:
+        if _addr_blocked(literal, from_dns=False):
+            raise _Refused(f"refused address: {host}")
+        if literal.version == 4:
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(literal), port))]
+        return [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(literal), port, 0, 0))]
+    infos = _within_cap(lambda: _resolve(host, port))
+    if not infos:
+        raise OSError(f"no address for {host}")
+    for info in infos:
+        if _addr_blocked(ipaddress.ip_address(info[4][0]), from_dns=True):
+            raise _Refused(f"refused address for {host}: {info[4][0]}")
+    return infos
+
+
+def _guarded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):
+    """``socket.create_connection`` that connects only to addresses ``_checked_addresses`` let through."""
+    host, port = address[0], address[1]
+    return _open_socket(_checked_addresses(host, port), host, timeout, source_address)
+
+
 class _GuardedHTTPConnection(http.client.HTTPConnection):
     def __init__(self, *args, rp_direct: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
-        if rp_direct:
-            self._create_connection = _guarded_create_connection
+        self._create_connection = _guarded_create_connection if rp_direct else _capped_create_connection
 
 
 class _GuardedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, *args, rp_direct: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
-        if rp_direct:
-            self._create_connection = _guarded_create_connection
+        self._create_connection = _guarded_create_connection if rp_direct else _capped_create_connection
+        # The TLS socket wrapped around ours is capped too (it behaves like ssl.SSLSocket outside a download).
+        self._context.sslsocket_class = _CappedSSLSocket
 
 
 def _guarded_open(handler, connection_class, req, **kwargs):
@@ -551,14 +856,28 @@ _OPENER = _build_opener()
 
 
 def _fetch_http(url: str, day: Path, stem: str, max_bytes: Optional[int], referer: Optional[str], timeout: float) -> dict:
-    headers = {"User-Agent": USER_AGENT, "Accept": "image/avif,image/webp,image/png,image/*;q=0.8,*/*;q=0.5"}
+    """Download one image within ``timeout`` seconds in total (0.3.1 P3), the 403 retry included."""
+    _CAP.deadline = time.monotonic() + timeout
+    try:
+        return _fetch_http_once(url, day, stem, max_bytes, referer)
+    finally:
+        _CAP.deadline = None
+
+
+def _timed_out(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+
+
+def _fetch_http_once(url: str, day: Path, stem: str, max_bytes: Optional[int], referer: Optional[str]) -> dict:
+    # No image/avif in Accept (0.3.1 P2): CDNs that negotiate then send WebP/JPEG/PNG; AVIF that comes
+    # anyway is converted to PNG in _finish.
+    headers = {"User-Agent": USER_AGENT, "Accept": "image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5"}
     if referer and urllib.parse.urlsplit(referer).scheme in ("http", "https"):
         headers["Referer"] = referer
     part: Optional[Path] = None  # set while a temporary file exists that is not yet handed to _finish
-    deadline = time.monotonic() + timeout
     try:
         request = urllib.request.Request(url, headers=headers)
-        with _OPENER.open(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=_time_left()) as response:
             length = response.headers.get("Content-Length")
             if max_bytes is not None and length and length.isdigit() and int(length) > max_bytes:
                 return _fail(TOO_LARGE)
@@ -567,8 +886,7 @@ def _fetch_http(url: str, day: Path, stem: str, max_bytes: Optional[int], refere
             fd, part = _new_part(day, stem)
             with os.fdopen(fd, "wb") as out:
                 while True:
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("download exceeded timeout")
+                    _time_left()  # raises once the cap is used up, even between reads that each return data
                     chunk = response.read(CHUNK)
                     if not chunk:
                         break
@@ -578,8 +896,11 @@ def _fetch_http(url: str, day: Path, stem: str, max_bytes: Optional[int], refere
                     if len(head) < SNIFF_BYTES:
                         head += chunk[: SNIFF_BYTES - len(head)]
                     out.write(chunk)
+            # A connection that closes early ends the body without an error; Content-Length tells (0.3.1 P1).
+            if length and length.isdigit() and not getattr(response, "chunked", False) and size < int(length):
+                raise http.client.IncompleteRead(head, int(length) - size)
         done, part = part, None
-        return _finish(done, head, day, stem)
+        return _finish(done, head, day, stem, max_bytes)
     except _TooLarge:
         return _fail(TOO_LARGE)
     except _Refused:  # a proxied request's host, checked before it was sent
@@ -587,13 +908,22 @@ def _fetch_http(url: str, day: Path, stem: str, max_bytes: Optional[int], refere
     except urllib.error.HTTPError as exc:
         if exc.code == 403 and not referer:
             # Hotlink protection that refuses an empty Referer (dogfood 11-10, 少数派's CDN). The
-            # image's own site is sent, never the page the user copied from; one retry only.
+            # image's own site is sent, never the page the user copied from; one retry only, within
+            # the same time cap.
             parts = urllib.parse.urlsplit(url)
-            return _fetch_http(url, day, stem, max_bytes, f"{parts.scheme}://{parts.netloc}/", max(1.0, deadline - time.monotonic()))
+            return _fetch_http_once(url, day, stem, max_bytes, f"{parts.scheme}://{parts.netloc}/")
         return _fail(f"{HTTP_ERROR}:{exc.code}")
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError, http.client.HTTPException) as exc:
+        # HTTPException: a cut-off body (IncompleteRead), a bad port (InvalidURL), an overlong header line
+        # (LineTooLong) ... are this URL's failure, not the request's (0.3.1 P5).
         if isinstance(getattr(exc, "reason", None), _Refused):  # a direct connection, wrapped by urllib
             return _fail(BLOCKED)
+        if _timed_out(exc):
+            return _fail(TIMEOUT)
+        if isinstance(exc, _ProxyUnresolved) or isinstance(getattr(exc, "reason", None), _ProxyUnresolved):
+            return _fail(PROXY_NOT_RESOLVED)  # check the proxy setting, not the image's host
+        if isinstance(exc, socket.gaierror) or isinstance(getattr(exc, "reason", None), socket.gaierror):
+            return _fail(NOT_RESOLVED)
         return _fail(f"{NETWORK}:{type(exc).__name__}")
     finally:
         if part is not None:
@@ -649,8 +979,7 @@ def fetch_images(
         raise ValueError(f"at most {MAX_URLS} urls per request")
     referer = referer if isinstance(referer, str) else None
     root = cache_root(cache_dir)
-    if auto_delete:
-        cleanup(cache_dir, days, now=now)
+    auto_cleanup(cache_dir, {"auto_delete": bool(auto_delete), "days": days}, now=now)
     try:
         day = _date_dir(root, now if now is not None else time.time())
     except _UnsafeCache:
@@ -739,13 +1068,13 @@ CONVERTIBLE_EXTS = (".tif", ".tiff", ".heic", ".heif", ".bmp", ".avif")
 MAX_CONVERT_BYTES = 50 * 1024 * 1024
 
 
-def to_png(path: str, cache_dir: Optional[str] = None, *, now: Optional[float] = None) -> dict:
+def to_png(path: str, cache_dir: Optional[str] = None, *, now: Optional[float] = None, cleanup: Any = None) -> dict:
     """Re-encode one local TIFF/HEIC/BMP/AVIF image as PNG inside the plugin cache.
 
     Returns ``{"path": <png>, "error": None}`` or ``{"path": None, "error": <code>}`` with code
-    ``unsupported_type`` / ``not_found`` / ``too_large`` / ``decode_failed``. The same bytes map
+    ``unsupported_type`` / ``not_found`` / ``unreadable`` / ``too_large`` / ``decode_failed``. The same bytes map
     to the same PNG (content hash), so a re-send reuses it. Raises ValueError for a relative path
-    or a bad cache directory."""
+    or a bad cache directory. ``cleanup``: the client's cache settings (``auto_cleanup``)."""
     src = Path(path)
     if not src.is_absolute():
         raise ValueError(f"path must be absolute: {path}")
@@ -753,9 +1082,13 @@ def to_png(path: str, cache_dir: Optional[str] = None, *, now: Optional[float] =
         return {"path": None, "error": "unsupported_type"}
     if not src.is_file():
         return {"path": None, "error": "not_found"}
-    if src.stat().st_size > MAX_CONVERT_BYTES:
-        return {"path": None, "error": "too_large"}
-    data = src.read_bytes()
+    try:
+        if src.stat().st_size > MAX_CONVERT_BYTES:
+            return {"path": None, "error": "too_large"}
+        data = src.read_bytes()
+    except OSError:  # no permission to read it, or it went away: this image's failure (0.3.1 P5)
+        return {"path": None, "error": "unreadable"}
+    auto_cleanup(cache_dir, cleanup, now=now)
     try:
         day = _date_dir(cache_root(cache_dir), time.time() if now is None else now)
     except _UnsafeCache:
@@ -764,32 +1097,40 @@ def to_png(path: str, cache_dir: Optional[str] = None, *, now: Optional[float] =
     if _plain_file(out):
         return {"path": str(out), "error": None}
     try:
-        import io
-        import tempfile
-
-        from PIL import Image
-
-        if src.suffix.lower() in (".heic", ".heif"):
-            try:
-                from pillow_heif import register_heif_opener  # optional plugin
-                register_heif_opener()
-            except Exception:
-                pass
-        with Image.open(io.BytesIO(data)) as image:
-            image.load()
-            converted = image if image.mode in ("RGB", "RGBA", "L", "LA") else image.convert("RGBA")
-            fd, tmp = tempfile.mkstemp(dir=day, suffix=".png.part")
-            try:
-                with os.fdopen(fd, "wb") as handle:
-                    converted.save(handle, format="PNG")
-                os.replace(tmp, out)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
-                raise
+        _encode_png(data, day, out, heif=src.suffix.lower() in (".heic", ".heif"))
     except Exception:
-        return {"path": None, "error": "decode_failed"}
+        return {"path": None, "error": DECODE_FAILED}
     return {"path": str(out), "error": None}
+
+
+def _encode_png(data: bytes, day: Path, out: Path, *, heif: bool = False, max_pixels: Optional[int] = None) -> None:
+    """Decode ``data`` with Pillow and write it to ``out`` as PNG (temporary file in ``day`` +
+    ``os.replace``). Raises on any failure (no Pillow, no codec, a broken file); ``_TooLarge`` when the
+    image has more than ``max_pixels`` pixels, checked before decoding."""
+    import io
+
+    from PIL import Image
+
+    if heif:
+        try:
+            from pillow_heif import register_heif_opener  # optional plugin
+            register_heif_opener()
+        except Exception:
+            pass
+    with Image.open(io.BytesIO(data)) as image:
+        if max_pixels is not None and image.width * image.height > max_pixels:
+            raise _TooLarge()
+        image.load()
+        converted = image if image.mode in ("RGB", "RGBA", "L", "LA") else image.convert("RGBA")
+        fd, tmp = tempfile.mkstemp(dir=day, suffix=".png.part")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                converted.save(handle, format="PNG")
+            os.replace(tmp, out)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
 
 # ---- dogfood D9: preview copy of a pasted image (the composer chip «截图 N» has no path) ----
@@ -799,13 +1140,14 @@ _PREVIEW_SUFFIX = {"image/tiff": ".tiff", "image/tif": ".tiff", "image/heic": ".
                    "image/bmp": ".bmp", "image/avif": ".avif"}
 
 
-def save_preview(data_url: Any, cache_dir: Optional[str] = None, *, now: Optional[float] = None) -> dict:
+def save_preview(data_url: Any, cache_dir: Optional[str] = None, *, now: Optional[float] = None, cleanup: Any = None) -> dict:
     """Store a pasted image (``data:image/...;base64,...``) in the cache for preview only.
 
     PNG/JPEG/GIF/WebP are kept as they are; TIFF/HEIC/BMP/AVIF become PNG (via ``to_png``).
     Returns ``{"path", "error", "sha256"}``; error codes ``not_an_image`` / ``too_large`` /
     ``unsupported_type`` / ``decode_failed``. ``sha256`` is the digest of the pasted bytes (None when
-    they could not be read): the plugin matches it against the attachment files at send (11-07)."""
+    they could not be read): the plugin matches it against the attachment files at send (11-07).
+    ``cleanup``: the client's cache settings (``auto_cleanup``)."""
     match = DATA_URL_RE.match(data_url.strip()) if isinstance(data_url, str) else None
     if not match or ";base64" not in (match.group(2) or "").lower():
         return {"path": None, "error": "not_an_image"}
@@ -819,6 +1161,7 @@ def save_preview(data_url: Any, cache_dir: Optional[str] = None, *, now: Optiona
         return {"path": None, "error": "not_an_image"}
     if len(data) > MAX_PREVIEW_BYTES:
         return {"path": None, "error": "too_large"}
+    auto_cleanup(cache_dir, cleanup, now=now)
     return {**_store_preview(data, match.group(1), cache_dir, now), "sha256": hashlib.sha256(data).hexdigest()}
 
 
@@ -874,9 +1217,29 @@ def _stt_module():
     return stt
 
 
+def _hf_hub_dir() -> Path:
+    """Where huggingface_hub (and so faster-whisper) keeps models, in its own order: ``HF_HUB_CACHE`` (or
+    the older ``HUGGINGFACE_HUB_CACHE``), else ``$HF_HOME/hub``, else ``$XDG_CACHE_HOME/huggingface/hub``,
+    else ``~/.cache/huggingface/hub``."""
+    hub = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if hub:
+        return Path(hub).expanduser()
+    home = os.environ.get("HF_HOME") or os.path.join(os.environ.get("XDG_CACHE_HOME") or "~/.cache", "huggingface")
+    return Path(home).expanduser() / "hub"
+
+
 def _hf_cached(repo: str) -> bool:
-    hub = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface")) / "hub"
-    return (hub / f"models--{repo.replace('/', '--')}").is_dir()
+    """True when a snapshot of ``repo`` holds its weights (``model.bin``, non-empty, link resolved). An
+    interrupted first download leaves the folder without them (0.3.1 P9), and Hermes then downloads again."""
+    snapshots = _hf_hub_dir() / f"models--{repo.replace('/', '--')}" / "snapshots"
+    try:
+        for snapshot in snapshots.iterdir():
+            weights = snapshot / "model.bin"
+            if weights.is_file() and weights.stat().st_size > 0:
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _stt_config() -> dict:
@@ -1065,15 +1428,16 @@ MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
 MARKDOWN_NAME_RE = re.compile(r"^[0-9a-f]{20}\.md$")
 
 
-def save_markdown(markdown: Any, cache_dir: Optional[str] = None, *, now: Optional[float] = None) -> dict:
+def save_markdown(markdown: Any, cache_dir: Optional[str] = None, *, now: Optional[float] = None, cleanup: Any = None) -> dict:
     """Write a converted long paste to ``<cache>/<date>/<sha20>.md``. Returns ``{"path", "error"}``;
-    errors ``not_text`` / ``too_large``. Same content → same file."""
+    errors ``not_text`` / ``too_large``. Same content → same file. ``cleanup``: as for ``auto_cleanup``."""
     if not isinstance(markdown, str):
         return {"path": None, "error": "not_text"}
     data = markdown.encode("utf-8")
     if len(data) > MAX_MARKDOWN_BYTES:
         return {"path": None, "error": "too_large"}
     now = time.time() if now is None else now
+    auto_cleanup(cache_dir, cleanup, now=now)
     try:
         day = _date_dir(cache_root(cache_dir), now)
     except _UnsafeCache:

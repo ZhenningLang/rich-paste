@@ -4,7 +4,9 @@ The desktop half sends every limit and the cache directory with each call;
 this module reads no config. Limits are clamped by ``rp_cache`` (review F2), and
 a client's cache directory is used only when it lies under the user's home
 directory (``rp_cache.client_cache_dir``, review F5); otherwise the default
-directory is used and the response carries a short ``warning``. The logic lives
+directory is used and the response carries a short ``warning``. Every route that writes to the cache
+(/fetch-images, /save-preview, /to-png, /save-markdown) takes the optional ``cleanup`` object
+``{"auto_delete", "days"}`` and cleans the cache at most once an hour (0.3.1 P4). The logic lives
 in ``rp_cache.py`` beside the package root so it can be tested without FastAPI.
 """
 
@@ -149,7 +151,8 @@ async def to_png(body: dict):
     if not isinstance(path, str):
         raise HTTPException(status_code=400, detail="path must be a string")
     try:
-        result, warning = await asyncio.to_thread(_in_client_cache, rp_cache.to_png, path, cache_dir=body.get("cache_dir"))
+        result, warning = await asyncio.to_thread(_in_client_cache, rp_cache.to_png, path, cache_dir=body.get("cache_dir"),
+                                                  cleanup=body.get("cleanup"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     logger.info("rich-paste to-png %s -> %s", Path(path).suffix, result["error"] or "png")
@@ -161,7 +164,7 @@ async def save_preview(body: dict):
     """Preview copy of a pasted image for the «截图 N» chip (dogfood D9)."""
     try:
         return _warned(*await asyncio.to_thread(_in_client_cache, rp_cache.save_preview, body.get("data_url"),
-                                                cache_dir=body.get("cache_dir")))
+                                                cache_dir=body.get("cache_dir"), cleanup=body.get("cleanup")))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -189,7 +192,7 @@ async def save_markdown(body: dict):
     """Keep a converted long paste on disk so a plugin reload does not lose it (11-07)."""
     try:
         return _warned(*await asyncio.to_thread(_in_client_cache, rp_cache.save_markdown, body.get("markdown"),
-                                                cache_dir=body.get("cache_dir")))
+                                                cache_dir=body.get("cache_dir"), cleanup=body.get("cleanup")))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

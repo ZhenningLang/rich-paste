@@ -19,7 +19,20 @@ import rp_cache
 # dashboard/plugin_api.py loads rp_cache under this name; share the one module so monkeypatches reach the routes.
 sys.modules.setdefault("rich_paste_rp_cache", rp_cache)
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
+def _png(width: int = 16, height: int = 16) -> bytes:
+    """A real, decodable PNG (0.3.1 P1: a cached file must decode before it is reused), stored uncompressed."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(b"\x00" + bytes((x * 16 + y) % 256 for x in range(width * 3)) for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 0)) + chunk(b"IEND", b""))
+
+
+PNG = _png()
 JPG = b"\xff\xd8\xff\xe0" + b"\x01" * 200
 BIG = b"\x89PNG\r\n\x1a\n" + b"\x00" * (3 * 1024 * 1024)
 
@@ -575,11 +588,28 @@ class _FakeSTT:
         return self.result
 
 
-def test_d10_stt_status_local_needs_download(monkeypatch, tmp_path):
-    monkeypatch.setenv("HF_HOME", str(tmp_path))
+def _hf_model(hub: Path, repo: str, weights: bytes = b"w") -> Path:
+    """A Hugging Face cache entry as huggingface_hub leaves it: the weights in blobs/, linked from snapshots/<rev>/."""
+    folder = hub / f"models--{repo.replace('/', '--')}"
+    (folder / "blobs").mkdir(parents=True, exist_ok=True)
+    (folder / "snapshots" / "abc123").mkdir(parents=True, exist_ok=True)
+    (folder / "blobs" / "deadbeef").write_bytes(weights)
+    (folder / "snapshots" / "abc123" / "model.bin").symlink_to(folder / "blobs" / "deadbeef")
+    return folder
+
+
+@pytest.fixture
+def hf_env(monkeypatch):
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def test_d10_stt_status_local_needs_download(hf_env, tmp_path):
+    hf_env.setenv("HF_HOME", str(tmp_path))
     out = rp_cache.stt_status(config={"provider": "local", "language": "en"})
     assert out == {"kind": "local", "provider": "local", "needs_download": True, "model": "base", "download_mb": 150, "language": "en"}
-    (tmp_path / "hub" / "models--Systran--faster-whisper-base").mkdir(parents=True)
+    _hf_model(tmp_path / "hub", "Systran/faster-whisper-base")
     assert rp_cache.stt_status(config={"provider": "local", "language": "en"})["needs_download"] is False
 
 
@@ -789,13 +819,13 @@ def test_stt_model_choice_reaches_local_only(tmp_path):
     assert cloud.models == [None], "a cloud provider keeps its own model"
 
 
-def test_stt_status_reports_the_chosen_model(monkeypatch, tmp_path):
-    monkeypatch.setenv("HF_HOME", str(tmp_path))
+def test_stt_status_reports_the_chosen_model(hf_env, tmp_path):
+    hf_env.setenv("HF_HOME", str(tmp_path))
     out = rp_cache.stt_status(model="small", config={"provider": "local", "language": "en"})
     assert (out["model"], out["needs_download"], out["download_mb"]) == ("small", True, 490)
     turbo = rp_cache.stt_status(model="turbo", config={"provider": "local", "language": "en"})
     assert (turbo["model"], turbo["download_mb"]) == ("turbo", 1620)
-    (tmp_path / "hub" / "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo").mkdir(parents=True)
+    _hf_model(tmp_path / "hub", "mobiuslabsgmbh/faster-whisper-large-v3-turbo")
     assert rp_cache.stt_status(model="turbo", config={"provider": "local", "language": "en"})["needs_download"] is False
     assert rp_cache.stt_status(model="bogus", config={"provider": "local", "language": "en"})["model"] == "base"
     assert rp_cache.stt_status(model="small", config={"provider": "xai", "language": "en"})["model"] is None
@@ -908,7 +938,8 @@ def test_results_carry_the_image_size_for_the_small_image_rule(tmp_path):
     buf = io.BytesIO()
     Image.new("RGB", (64, 48), (1, 2, 3)).save(buf, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-    out = rp_cache.fetch_images([url, "data:image/png;base64," + base64.b64encode(PNG).decode()], cache_dir=str(tmp_path))
+    unreadable = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
+    out = rp_cache.fetch_images([url, "data:image/png;base64," + base64.b64encode(unreadable).decode()], cache_dir=str(tmp_path))
     assert out[0]["size"] == [64, 48]
     assert out[1]["error"] is None and "size" not in out[1]  # a file PIL cannot read just has no size
 
@@ -1355,3 +1386,703 @@ def test_review_1110_stt_language_order(monkeypatch):
 def test_review_1110_stt_disabled_like_hermes():
     for value in (False, "false", "off", "", "0", "disabled"):
         assert rp_cache.stt_status(config={"enabled": value, "provider": "local"})["kind"] == "none", value
+
+
+# ---- 0.3.1 (spec docs/specs/0.3.1/spec.md, part P) ----
+
+class Handler031(http.server.BaseHTTPRequestHandler):
+    """Misbehaving servers: cut-off bodies, slow drips, content negotiation."""
+
+    def log_message(self, *args):
+        pass
+
+    def _drip(self, data: bytes, seconds: float, step: float = 0.1) -> None:
+        end = time.monotonic() + seconds
+        for byte in data:
+            if time.monotonic() > end:
+                return
+            try:
+                self.wfile.write(bytes([byte]))
+                self.wfile.flush()
+            except OSError:
+                return
+            time.sleep(step)
+
+    def do_GET(self):  # noqa: N802
+        Handler031.hits.append(self.path)
+        if self.path == "/chunked-cut.png":  # promises a 4096-byte chunk, sends 100 bytes, closes
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"1000\r\n" + PNG[:100])
+            self.wfile.flush()
+            return
+        if self.path == "/cut.jpg":  # Content-Length 5004, connection dies after 300 bytes
+            body = JPG_FULL
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body[:300])
+            self.wfile.flush()
+            return
+        if self.path.split("?")[0] == "/ok.png":  # ?anything: a distinct URL (and cache entry) per test
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(PNG)))
+            self.end_headers()
+            self.wfile.write(PNG)
+            return
+        if self.path in ("/negotiated", "/always.avif", "/broken.avif"):
+            Handler031.accepts.append(self.headers.get("Accept") or "")
+            avif = self.path != "/negotiated" or "image/avif" in (self.headers.get("Accept") or "")
+            body = {"/always.avif": avif_bytes(), "/broken.avif": AVIF_HEADER + b"\x00" * 200}.get(self.path, AVIF_HEADER) if avif else PNG
+            self.send_response(200)
+            self.send_header("Content-Type", "image/avif" if avif else "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/trickle.png":  # one byte every 0.1 s: never idle long enough for a per-read timeout
+            self.send_response(200)
+            self.send_header("Content-Length", "100000")
+            self.end_headers()
+            self.wfile.write(PNG[:16])
+            self.wfile.flush()
+            self._drip(b"\x00" * 1000, 6)
+            return
+        if self.path == "/slow-headers.png":  # the status line, then the headers one byte every 0.1 s
+            self.wfile.write(b"HTTP/1.0 200 OK\r\n")
+            self.wfile.flush()
+            self._drip(b"X-Padding: " + b"a" * 200 + b"\r\n\r\n", 6)
+            return
+        if self.path.startswith("/hop/"):  # /hop/<n>: 0.4 s, then a redirect to /hop/<n-1>; /hop/0 is the image
+            n = int(self.path.rsplit("/", 1)[1])
+            time.sleep(0.4)
+            if n > 0:
+                self.send_response(302)
+                self.send_header("Location", f"/hop/{n - 1}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(PNG)))
+            self.end_headers()
+            self.wfile.write(PNG)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+# A minimal ISO-BMFF header, as a CDN sends for Accept: image/avif.
+AVIF_HEADER = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1miaf"
+Handler031.accepts = []
+Handler031.hits = []
+
+
+def avif_bytes(size=(20, 10)) -> bytes:
+    import io
+    Image = pytest.importorskip("PIL.Image")
+    features = pytest.importorskip("PIL.features")
+    if not features.check("avif"):
+        pytest.skip("this Pillow cannot write AVIF")
+    buf = io.BytesIO()
+    Image.new("RGB", size, (10, 200, 30)).save(buf, format="AVIF")
+    return buf.getvalue()
+
+
+JPG_FULL = b"\xff\xd8\xff\xe0" + b"\x01" * 5000
+
+
+@pytest.fixture(scope="module")
+def server031():
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler031)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+
+
+# P5: one bad URL is a per-item error, never a 500 for the whole request.
+
+def test_p5_cut_chunked_body_is_a_network_error_and_other_urls_keep_their_result(server031, tmp_path):
+    out = rp_cache.fetch_images([f"{server031}/chunked-cut.png", _data_url(PNG, "image/png")],
+                                cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert out[0]["error"] == "network_error:IncompleteRead" and out[0]["path"] is None
+    assert out[1]["error"] is None
+    assert files_in(tmp_path) == [Path(out[1]["path"]).name], "no .part left behind"
+
+
+@pytest.mark.parametrize("url", ["http://example.com:abc/x.png", "http://example.com:99999/x.png"])
+def test_p5_bad_port_is_a_network_error(tmp_path, url):
+    [r] = rp_cache.fetch_images([url], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert r["path"] is None and r["error"].startswith("network_error"), r
+
+
+def test_p5_fetch_route_answers_200_for_a_cut_body(server031, tmp_path):
+    client, _module = _api("rp_api_under_test_p5")
+    r = client.post("/fetch-images", json={"urls": [f"{server031}/chunked-cut.png"], "cache_dir": str(tmp_path)})
+    assert r.status_code == 200
+    assert r.json()["results"][0]["error"] == "network_error:IncompleteRead"
+
+
+def test_p5_to_png_unreadable_source_is_a_per_item_error(tmp_path):
+    src = _tiff(tmp_path / "locked.tiff")
+    src.chmod(0)
+    try:
+        if os.access(src, os.R_OK):
+            pytest.skip("running as a user that can read mode-000 files")
+        assert rp_cache.to_png(str(src), str(tmp_path / "c")) == {"path": None, "error": "unreadable"}
+        client, _module = _api("rp_api_under_test_p5_png")
+        r = client.post("/to-png", json={"path": str(src), "cache_dir": str(tmp_path / "c")})
+        assert r.status_code == 200 and r.json()["error"] == "unreadable"
+    finally:
+        src.chmod(0o600)
+
+
+# P1: a cut-off download is never kept, and a broken cached file is never reused.
+
+def test_p1_body_shorter_than_content_length_is_rejected_and_not_kept(server031, tmp_path):
+    for _ in range(2):  # the second paste of the same URL finds nothing to reuse
+        [r] = rp_cache.fetch_images([f"{server031}/cut.jpg"], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+        assert r["path"] is None and r["error"] == "network_error:IncompleteRead", r
+        assert files_in(tmp_path) == []
+
+
+def _encoded(fmt: str, size=(64, 48), **kw) -> bytes:
+    import io
+    Image = pytest.importorskip("PIL.Image")
+    first = Image.new("RGB", size, (200, 30, 30))
+    buf = io.BytesIO()
+    if fmt == "MPO":  # a multi-picture JPEG, as phone cameras write: Pillow names it MPO, not JPEG
+        first.save(buf, format="MPO", save_all=True, append_images=[Image.new("RGB", size, (30, 30, 200))])
+    else:
+        first.save(buf, format=fmt, **kw)
+    return buf.getvalue()
+
+
+def _huge_png(side=14000) -> bytes:
+    """A valid 1-bit PNG past Pillow's decompression-bomb limit (196 Mpx) that is small on disk."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = (b"\x00" + b"\x00" * ((side + 7) // 8)) * side
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 1, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def _plant(tmp_path, url, ext, data) -> Path:
+    day = rp_cache._date_dir(rp_cache.cache_root(str(tmp_path)), time.time())
+    path = day / f"{_stem(url)}.{ext}"
+    path.write_bytes(data)
+    return path
+
+
+def _ok_url(server031, request):
+    return f"{server031}/ok.png?{request.node.name}"
+
+
+def _noise_gif(size=(120, 80), frames=1) -> bytes:
+    import io
+    Image = pytest.importorskip("PIL.Image")
+    images = [Image.effect_noise(size, 60 + i).convert("P") for i in range(frames)]
+    buf = io.BytesIO()
+    images[0].save(buf, format="GIF", save_all=frames > 1, append_images=images[1:])
+    return buf.getvalue()
+
+
+def _gif_cut_on_3b() -> bytes:
+    """A GIF cut where the last byte kept is an image-data byte that happens to be 0x3B (the trailer's value)."""
+    data = _noise_gif()
+    cut = next(n for n in range(len(data) // 2, len(data) - 2) if data[n - 1] == 0x3B)
+    return data[:cut]
+
+
+def _jpeg_with_thumbnail() -> tuple[bytes, int]:
+    """A JPEG whose EXIF (APP1) carries a thumbnail JPEG, and the offset just past the thumbnail's FFD9."""
+    jpg, thumb = _encoded("JPEG", (120, 80)), _encoded("JPEG", (30, 20))
+    exif = b"Exif\x00\x00II*\x00\x08\x00\x00\x00" + b"\x00\x00" + b"\x00\x00\x00\x00"  # an empty IFD, then the thumbnail
+    payload = exif + thumb + b"\x00" * 512
+    segment = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    return jpg[:2] + segment + jpg[2:], 2 + 4 + len(exif) + len(thumb)
+
+
+BROKEN = {
+    "jpg": ("jpg", lambda: JPG_FULL[:300]),  # what 0.3.0 kept from a cut-off download: no end-of-image marker
+    "jpg-cut-after-thumbnail": ("jpg", lambda: (lambda full, end: full[:end])(*_jpeg_with_thumbnail())),
+    "png": ("png", lambda: PNG[:-30]),  # stops inside IDAT, never reaches IEND
+    "gif": ("gif", lambda: _encoded("GIF")[:-1]),  # no 0x3B trailer
+    "gif-cut-on-3b": ("gif", _gif_cut_on_3b),
+    "webp": ("webp", lambda: _encoded("WEBP", lossless=True)[:-10]),  # shorter than its RIFF size
+}
+
+
+@pytest.mark.parametrize("kind", sorted(BROKEN))
+def test_p1_broken_cached_file_is_fetched_again(server031, tmp_path, request, kind):
+    ext, make = BROKEN[kind]
+    url = _ok_url(server031, request)
+    _plant(tmp_path, url, ext, make())
+    Handler031.hits.clear()
+    [r] = rp_cache.fetch_images([url], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert r["error"] is None and r["path"].endswith(".png") and Path(r["path"]).read_bytes() == PNG, r
+    assert Handler031.hits.count(urllib.parse.urlsplit(url).path + "?" + request.node.name) == 1, "downloaded again"
+    [again] = rp_cache.fetch_images([url], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert again["path"] == r["path"] and len(Handler031.hits) == 1, "the complete new copy is reused, no second download"
+
+
+VALID = {
+    "jpg": lambda: _encoded("JPEG"),
+    "mpo": lambda: _encoded("MPO"),
+    "padded-jpg": lambda: _encoded("JPEG") + b"\x00" * 64,  # some encoders pad after the end marker
+    "png": lambda: PNG,
+    "huge-png": _huge_png,
+    "gif": lambda: _encoded("GIF"),
+    "animated-gif": lambda: _noise_gif(frames=4),
+    "jpg-with-thumbnail": lambda: _jpeg_with_thumbnail()[0],
+    "webp": lambda: _encoded("WEBP", lossless=True),
+    "lossy-webp": lambda: _encoded("WEBP", quality=50),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(VALID))
+def test_p1_complete_cached_file_is_reused_without_a_download(server031, tmp_path, request, kind):
+    ext = {"mpo": "jpg", "padded-jpg": "jpg", "huge-png": "png", "lossy-webp": "webp",
+           "animated-gif": "gif", "jpg-with-thumbnail": "jpg"}.get(kind, kind)
+    url = _ok_url(server031, request)
+    planted = _plant(tmp_path, url, ext, VALID[kind]())
+    Handler031.hits.clear()
+    [r] = rp_cache.fetch_images([url], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert r["path"] == str(planted.resolve()) and Handler031.hits == [], (r, Handler031.hits)
+
+
+def test_p1_cache_check_is_structural_not_a_decode(server031, tmp_path, request, monkeypatch):
+    """Reuse never decodes pixels (a 9000x9000 PNG is 243 MB decoded, on every paste): it works without Pillow."""
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    good, bad = _ok_url(server031, request) + "-good", _ok_url(server031, request) + "-bad"
+    planted = _plant(tmp_path, good, "png", PNG)
+    _plant(tmp_path, bad, "png", PNG[:-30])
+    Handler031.hits.clear()
+    out = rp_cache.fetch_images([good, bad], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert out[0]["path"] == str(planted.resolve())
+    assert out[1]["error"] is None and len(Handler031.hits) == 1, "only the broken one was fetched again"
+
+
+def test_p1_cached_file_with_the_wrong_type_is_not_reused(server031, tmp_path, request):
+    url = _ok_url(server031, request)
+    _plant(tmp_path, url, "gif", PNG)  # complete, but not the GIF its name claims
+    Handler031.hits.clear()
+    [r] = rp_cache.fetch_images([url], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert r["error"] is None and r["path"].endswith(".png") and len(Handler031.hits) == 1, r
+
+
+# P2: CDNs are not asked for AVIF, and AVIF that arrives anyway becomes PNG.
+
+def test_p2_accept_header_does_not_ask_for_avif(server031, tmp_path):
+    Handler031.accepts.clear()
+    [r] = rp_cache.fetch_images([f"{server031}/negotiated"], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert r["error"] is None and r["path"].endswith(".png"), r
+    assert Handler031.accepts and all("avif" not in a for a in Handler031.accepts), Handler031.accepts
+    assert "image/webp" in Handler031.accepts[0] and "image/png" in Handler031.accepts[0]
+
+
+@pytest.mark.parametrize("kind", ["http", "data"])
+def test_p2_avif_is_converted_to_png(server031, tmp_path, kind):
+    Image = pytest.importorskip("PIL.Image")
+    url = f"{server031}/always.avif" if kind == "http" else _data_url(avif_bytes(), "image/avif")
+    [r] = rp_cache.fetch_images([url], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert r["error"] is None and r["path"].endswith(".png"), r
+    with Image.open(r["path"]) as image:
+        assert image.format == "PNG" and image.size == (20, 10)
+    assert r["size"] == [20, 10]
+    assert files_in(tmp_path) == [Path(r["path"]).name], "no .part or source copy left behind"
+    [again] = rp_cache.fetch_images([url], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert again["path"] == r["path"]
+
+
+def test_p2_avif_that_cannot_be_converted_is_a_clear_per_item_error(server031, tmp_path, monkeypatch):
+    [r] = rp_cache.fetch_images([f"{server031}/broken.avif"], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert r == {"url": f"{server031}/broken.avif", "path": None, "error": "decode_failed"}
+    monkeypatch.setitem(sys.modules, "PIL", None)  # no Pillow at all: same answer, nothing kept
+    [r] = rp_cache.fetch_images([_data_url(AVIF_HEADER + b"\x00" * 50, "image/avif")], cache_dir=str(tmp_path),
+                                auto_delete=False)
+    assert r["error"] == "decode_failed"
+    assert files_in(tmp_path) == []
+
+
+def test_p2_avif_sniffing():
+    assert rp_cache._is_avif(AVIF_HEADER)
+    assert rp_cache._is_avif(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avis")  # AVIF as a compatible brand
+    assert not rp_cache._is_avif(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic")  # HEIC is not AVIF
+    assert not rp_cache._is_avif(PNG) and not rp_cache._is_avif(b"ftypavif")
+
+
+# P3: one wall-clock cap per image covers DNS, every redirect hop, the TLS handshake and every read.
+
+def _timed_fetch(url, tmp_path, cap):
+    t0 = time.monotonic()
+    [r] = rp_cache.fetch_images([url], cache_dir=str(tmp_path), auto_delete=False, timeout=cap)
+    return r, time.monotonic() - t0
+
+
+@pytest.mark.parametrize("path", ["/trickle.png", "/slow-headers.png", "/hop/5"])
+def test_p3_slow_server_hits_the_total_cap(server031, tmp_path, path):
+    r, took = _timed_fetch(server031 + path, tmp_path, 1.0)
+    assert r["path"] is None and r["error"] == "timeout", r
+    assert took < 2.0, f"took {took:.2f}s with a 1 s cap"
+    assert files_in(tmp_path) == []
+
+
+def test_p3_redirects_within_the_cap_still_work(server031, tmp_path):
+    r, _took = _timed_fetch(server031 + "/hop/2", tmp_path, 5.0)
+    assert r["error"] is None, r
+
+
+def test_p3_slow_dns_hits_the_cap(server031, tmp_path, monkeypatch):
+    port = urllib.parse.urlsplit(server031).port
+    real = rp_cache._resolve
+
+    def slow(host, port_):
+        if host == "slow-dns.test":
+            time.sleep(3)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_))]
+        return real(host, port_)
+
+    monkeypatch.setattr(rp_cache, "_resolve", slow)
+    r, took = _timed_fetch(f"http://slow-dns.test:{port}/ok.png", tmp_path, 1.0)
+    assert r["error"] == "timeout" and took < 2.0, (r, took)
+
+
+@pytest.fixture
+def silent_tcp():
+    """Accepts connections and never says anything: a TLS handshake that never finishes."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    held = []
+    stop = threading.Event()
+
+    def accept():
+        listener.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                held.append(listener.accept()[0])
+            except OSError:
+                continue
+
+    threading.Thread(target=accept, daemon=True).start()
+    yield listener.getsockname()[1]
+    stop.set()
+    for conn in held:
+        conn.close()
+    listener.close()
+
+
+def test_p3_slow_dns_then_a_stalled_tls_handshake_share_one_cap(silent_tcp, tmp_path, monkeypatch):
+    """0.7 s of lookup leaves 0.3 s for the handshake; a per-step timeout would allow 0.7 + 1.0 s.
+    (The handshake gets the TCP socket's timeout, set to the time left on connect, as one deadline in
+    CPython's ssl, so this does not depend on the sslsocket_class line: test_p3_https_trickle_hits_the_cap
+    is the test that fails without it.)"""
+    real = rp_cache._resolve
+
+    def slow(host, port):
+        if host == "stall.test":
+            time.sleep(0.7)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        return real(host, port)
+
+    monkeypatch.setattr(rp_cache, "_resolve", slow)
+    r, took = _timed_fetch(f"https://stall.test:{silent_tcp}/a.png", tmp_path, 1.0)
+    assert r["error"] == "timeout" and took < 1.4, (r, took)
+
+
+@pytest.fixture(scope="module")
+def tls_server031(tmp_path_factory):
+    import shutil
+    import ssl
+    import subprocess
+    if not shutil.which("openssl"):
+        pytest.skip("openssl not available to make a test certificate")
+    folder = tmp_path_factory.mktemp("tls")
+    cert, key = folder / "cert.pem", folder / "key.pem"
+    made = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
+                           "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+                          capture_output=True, check=False)
+    if made.returncode != 0:
+        pytest.skip("openssl could not make a test certificate")
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler031)
+    httpd.daemon_threads = True
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(cert, key)
+    httpd.socket = server_ctx.wrap_socket(httpd.socket, server_side=True)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"https://127.0.0.1:{httpd.server_address[1]}", cert
+    httpd.shutdown()
+
+
+@pytest.fixture
+def trusts_test_cert(monkeypatch, tls_server031):
+    import ssl
+    import urllib.request
+    _url, cert = tls_server031
+    context = ssl.create_default_context(cafile=str(cert))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), rp_cache._GuardedHTTPHandler,
+                                         rp_cache._GuardedHTTPSHandler(context=context), rp_cache._HttpOnlyRedirects)
+    monkeypatch.setattr(rp_cache, "_OPENER", opener)
+
+
+def test_p3_https_trickle_hits_the_cap(tls_server031, trusts_test_cert, tmp_path):
+    base, _cert = tls_server031
+    ok, _took = _timed_fetch(base + "/ok.png", tmp_path, 5.0)
+    assert ok["error"] is None, ok  # the TLS fixture itself works
+    r, took = _timed_fetch(base + "/trickle.png", tmp_path, 1.0)
+    assert r["error"] == "timeout" and took < 2.0, (r, took)
+
+
+# P4: every route that writes to the cache cleans it (when the client's settings say so), at most once an hour.
+
+KEEP = {"auto_delete": True, "days": 7}
+
+
+def _writers(tmp_path):
+    """Each cache-writing call, taking ``cleanup`` and ``now``."""
+    src = _tiff(tmp_path / "shot.tiff")
+    return {
+        "save_preview": lambda cleanup, now: rp_cache.save_preview(_data_url(PNG, "image/png"), str(tmp_path), cleanup=cleanup, now=now),
+        "to_png": lambda cleanup, now: rp_cache.to_png(str(src), str(tmp_path), cleanup=cleanup, now=now),
+        "save_markdown": lambda cleanup, now: rp_cache.save_markdown("# x", str(tmp_path), cleanup=cleanup, now=now),
+        "fetch_images": lambda cleanup, now: rp_cache.fetch_images(
+            [_data_url(PNG, "image/png")], cache_dir=str(tmp_path), now=now,
+            auto_delete=bool(cleanup and cleanup.get("auto_delete")), days=(cleanup or {}).get("days", 7)),
+    }
+
+
+@pytest.mark.parametrize("name", ["save_preview", "to_png", "save_markdown", "fetch_images"])
+def test_p4_each_cache_writer_cleans_expired_days(tmp_path, name):
+    now = time.time()
+    old, fresh = make_day(tmp_path, 10, now), make_day(tmp_path, 2, now)
+    _writers(tmp_path)[name](KEEP, now)
+    assert not old.exists() and fresh.exists()
+
+
+@pytest.mark.parametrize("name", ["save_preview", "to_png", "save_markdown"])
+@pytest.mark.parametrize("cleanup", [None, {"auto_delete": False, "days": 7}])
+def test_p4_writers_keep_everything_when_auto_delete_is_off_or_not_sent(tmp_path, name, cleanup):
+    now = time.time()
+    old = make_day(tmp_path, 100, now)
+    _writers(tmp_path)[name](cleanup, now)
+    assert old.exists()
+
+
+def test_p4_writers_honour_the_retention_days(tmp_path):
+    now = time.time()
+    ten = make_day(tmp_path, 10, now)
+    rp_cache.save_markdown("# x", str(tmp_path), cleanup={"auto_delete": True, "days": 30}, now=now)
+    assert ten.exists()
+
+
+def test_p4_cleanup_runs_at_most_once_an_hour_per_cache_dir(tmp_path):
+    now = time.time()
+    first = make_day(tmp_path, 10, now)
+    writers = _writers(tmp_path)
+    writers["save_markdown"](KEEP, now)
+    assert not first.exists()
+    second = make_day(tmp_path, 11, now)
+    for name in ("save_preview", "to_png", "fetch_images"):
+        writers[name](KEEP, now + 3500)
+    assert second.exists(), "within the hour: no second cleanup, whichever route writes"
+    other = tmp_path / "other"
+    elsewhere = make_day(other, 10, now)
+    rp_cache.save_markdown("# x", str(other), cleanup=KEEP, now=now + 3500)
+    assert not elsewhere.exists(), "the hour is counted per cache directory"
+    writers["save_preview"](KEEP, now + 3601)
+    assert not second.exists(), "an hour later it runs again"
+
+
+def test_p4_explicit_cleanup_route_is_not_throttled(tmp_path):
+    now = time.time()
+    rp_cache.save_markdown("# x", str(tmp_path), cleanup=KEEP, now=now)
+    old = make_day(tmp_path, 10, now)
+    assert rp_cache.cleanup(str(tmp_path), 7, now=now) == 1 and not old.exists()
+
+
+def test_p4_write_routes_take_the_cleanup_settings(tmp_path):
+    client, _module = _api("rp_api_under_test_p4")
+    now = time.time()
+    src = _tiff(tmp_path / "shot.tiff")
+    bodies = {
+        "/save-preview": {"data_url": _data_url(PNG, "image/png")},
+        "/to-png": {"path": str(src)},
+        "/save-markdown": {"markdown": "# x"},
+    }
+    for index, (route, body) in enumerate(bodies.items()):
+        cache = tmp_path / f"c{index}"
+        old = make_day(cache, 10, now)
+        r = client.post(route, json={**body, "cache_dir": str(cache), "cleanup": KEEP})
+        assert r.status_code == 200 and r.json()["path"], (route, r.json())
+        assert not old.exists(), route
+        kept = make_day(tmp_path / f"k{index}", 10, now)
+        assert client.post(route, json={**body, "cache_dir": str(tmp_path / f"k{index}"), "cleanup": "junk"}).status_code == 200
+        assert kept.exists(), route
+
+
+# P6: the URL's host is always resolved here first (proxy or not); when that fails, the error says so.
+
+@pytest.mark.parametrize("proxied", [False, True])
+def test_p6_unresolvable_host_says_so_with_or_without_a_proxy(server031, tmp_path, monkeypatch, proxied):
+    def no_dns(host, port):
+        raise socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided, or not known")
+
+    monkeypatch.setattr(rp_cache, "_resolve", no_dns)
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "nothing.invalid")
+    monkeypatch.setattr(rp_cache, "_OPENER", rp_cache._build_opener({"http": server031, "https": server031} if proxied else {}))
+    Handler031.accepts.clear()
+    [r] = rp_cache.fetch_images(["http://images.example.com/negotiated"], cache_dir=str(tmp_path), auto_delete=False, timeout=3)
+    assert r["path"] is None and r["error"] == "network_error:host_not_resolved", r
+    assert Handler031.accepts == [], "nothing was sent to the proxy for a host it could not check"
+
+
+# P9: a local STT model counts as downloaded only when its weights are there, wherever the HF cache is.
+
+LOCAL = {"provider": "local", "language": "en"}
+
+
+def _needs(**kw):
+    return rp_cache.stt_status(config=LOCAL, **kw)["needs_download"]
+
+
+def test_p9_an_interrupted_download_still_needs_the_download(hf_env, tmp_path):
+    hf_env.setenv("HF_HOME", str(tmp_path))
+    folder = tmp_path / "hub" / "models--Systran--faster-whisper-base"
+    (folder / "snapshots" / "abc123").mkdir(parents=True)
+    (folder / "snapshots" / "abc123" / "config.json").write_text("{}")
+    (folder / "blobs").mkdir()
+    (folder / "blobs" / "deadbeef.incomplete").write_bytes(b"half")
+    assert _needs() is True, "a snapshot folder without model.bin is not a downloaded model"
+    (folder / "snapshots" / "abc123" / "model.bin").write_bytes(b"")
+    assert _needs() is True, "an empty weight file is not a downloaded model"
+    (folder / "snapshots" / "abc123" / "model.bin").unlink()
+    (folder / "snapshots" / "abc123" / "model.bin").symlink_to(folder / "blobs" / "gone")
+    assert _needs() is True, "a dangling link is not a downloaded model"
+
+
+def test_p9_hf_hub_cache_wins(hf_env, tmp_path):
+    hf_env.setenv("HF_HOME", str(tmp_path / "home"))
+    hf_env.setenv("HF_HUB_CACHE", str(tmp_path / "hub-here"))
+    _hf_model(tmp_path / "home" / "hub", "Systran/faster-whisper-base")
+    assert _needs() is True, "HF_HUB_CACHE, not HF_HOME/hub, is where faster-whisper looks"
+    _hf_model(tmp_path / "hub-here", "Systran/faster-whisper-base")
+    assert _needs() is False
+
+
+def test_p9_xdg_cache_home_is_used_without_hf_home(hf_env, tmp_path):
+    hf_env.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert _needs() is True
+    _hf_model(tmp_path / "xdg" / "huggingface" / "hub", "Systran/faster-whisper-base")
+    assert _needs() is False
+
+
+def test_p9_default_cache_under_home(hf_env, tmp_path):
+    hf_env.setenv("HOME", str(tmp_path))
+    _hf_model(tmp_path / ".cache" / "huggingface" / "hub", "Systran/faster-whisper-base")
+    assert _needs() is False
+
+
+# P3 review 11-16: a stuck resolver cannot pile up lookup threads.
+
+def _dns_threads():
+    return [t for t in threading.enumerate() if t.name == "rich-paste-dns" and t.is_alive()]
+
+
+def test_p3_stuck_resolver_leaves_a_bounded_number_of_lookup_threads(tmp_path, monkeypatch):
+    for t in _dns_threads():  # lookups left over from earlier tests
+        t.join(5)
+    release = threading.Event()
+    real = rp_cache._resolve
+    monkeypatch.setattr(rp_cache, "_resolve", lambda host, port: (release.wait(10), [])[1] if host.endswith(".stuck") else real(host, port))
+    try:
+        urls = [f"http://h{i}.stuck/x.png" for i in range(40)]
+        out = rp_cache.fetch_images(urls, cache_dir=str(tmp_path), auto_delete=False, timeout=0.2)
+        assert {r["error"] for r in out} == {"timeout"}
+        assert len(_dns_threads()) <= rp_cache.MAX_DNS_THREADS == 16
+    finally:
+        release.set()
+    for t in _dns_threads():
+        t.join(5)
+    slots = [rp_cache._DNS_SLOTS.acquire(blocking=False) for _ in range(rp_cache.MAX_DNS_THREADS)]
+    for taken in slots:
+        if taken:
+            rp_cache._DNS_SLOTS.release()
+    assert all(slots), "every finished lookup gave its slot back"
+
+
+# P6 review 11-16: a proxy whose own name does not resolve is reported as a proxy problem.
+
+def test_p6_unresolvable_proxy_says_proxy(tmp_path, monkeypatch, fake_dns):
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "nothing.invalid")
+    fake_dns.answers["img.test"] = ["93.184.216.34"]
+
+    def no_dns(host, port):
+        raise socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided, or not known")
+
+    monkeypatch.setattr(rp_cache, "_resolve_proxy", no_dns, raising=False)
+    monkeypatch.setattr(rp_cache, "_OPENER", rp_cache._build_opener({"http": "http://myproxy.lan:3128",
+                                                                     "https": "http://myproxy.lan:3128"}))
+    out = rp_cache.fetch_images(["http://img.test/a.png", "https://img.test/a.png"], cache_dir=str(tmp_path),
+                                auto_delete=False, timeout=3)
+    assert [r["error"] for r in out] == ["network_error:proxy_not_resolved"] * 2, out
+
+
+# P1 re-review 11-16: no proper prefix of a GIF or a JPEG (EXIF thumbnail included) counts as complete.
+
+@pytest.mark.parametrize("kind", ["gif", "animated-gif", "jpg-with-thumbnail", "mpo"])
+def test_p1_no_truncated_prefix_counts_as_complete(tmp_path, kind):
+    """For MPO, a cut exactly after its first picture leaves a whole JPEG, which is accepted: every
+    accepted prefix must then decode in full."""
+    data, ext = {
+        "gif": (lambda: _noise_gif((60, 40)), "gif"),
+        "animated-gif": (lambda: _noise_gif((40, 30), frames=3), "gif"),
+        "jpg-with-thumbnail": (lambda: _jpeg_with_thumbnail()[0], "jpg"),
+        "mpo": (lambda: _encoded("MPO", (40, 30)), "jpg"),
+    }[kind]
+    data = data()
+    path = tmp_path / f"x.{ext}"
+    path.write_bytes(data)
+    assert rp_cache._complete(path, ext)
+    accepted = []
+    for n in range(8, len(data)):
+        path.write_bytes(data[:n])
+        if rp_cache._complete(path, ext):
+            accepted.append(n)
+    if kind == "mpo":
+        Image = pytest.importorskip("PIL.Image")
+        import io
+        for n in accepted:
+            with Image.open(io.BytesIO(data[:n])) as image:
+                image.load()  # raises on a truncated picture
+        assert len(accepted) <= 1, accepted
+        return
+    assert accepted == [], f"{len(accepted)} of {len(data)} prefixes pass, e.g. {accepted[:5]}"
+
+
+def test_p3_lookup_thread_that_cannot_start_is_a_timeout_not_a_500(tmp_path, monkeypatch):
+    real_start = threading.Thread.start
+
+    def fail_start(self, *args):
+        if self.name == "rich-paste-dns":
+            raise RuntimeError("can't start new thread")
+        return real_start(self, *args)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    out = rp_cache.fetch_images([f"http://s{i}.example/x.png" for i in range(30)], cache_dir=str(tmp_path),
+                                auto_delete=False, timeout=2)
+    assert {r["error"] for r in out} == {"timeout"}
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    slots = [rp_cache._DNS_SLOTS.acquire(blocking=False) for _ in range(rp_cache.MAX_DNS_THREADS)]
+    for taken in slots:
+        if taken:
+            rp_cache._DNS_SLOTS.release()
+    assert all(slots), "the slot of a thread that never started is given back"

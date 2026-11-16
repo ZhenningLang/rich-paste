@@ -1,0 +1,47 @@
+name: Bug report
+description: Something in Rich Paste did not work the way you expected.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you copied (a web page, a screenshot, Finder files, audio), where from, and what ended up in the composer or in the model's answer.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: A public page URL helps a lot. Please do not paste private content.
+      placeholder: |
+        1. Open https://...
+        2. Select ... and copy
+        3. Paste into Hermes Desktop
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "Rich Paste version (Settings → Plugins → Rich Paste), Hermes version (`hermes --version`), macOS version"
+      placeholder: "Rich Paste 0.3.1, Hermes 0.25.0, macOS 26.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: model
+    attributes:
+      label: Does your model see images?
+      options:
+        - "Yes (supports_vision: true, or a vision model)"
+        - "No / text mode"
+        - "Not sure"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots or logs
+      description: Optional. Check them for personal paths or tokens before posting.

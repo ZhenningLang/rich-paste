@@ -65,6 +65,12 @@ var en = {
   missedFailed: "image download failed",
   // notices
   sessionSwitched: "You switched chats; the converted text was not written.",
+  switchedMarker: "You switched chats; the attachment block was not added.",
+  switchedTranscript: "You switched chats; the transcript was not added.",
+  switchedImages: "You switched chats; the downloaded images were not written.",
+  switchedUndo: "You switched chats; nothing was undone.",
+  switchedRemove: "You switched chats; the image was not removed.",
+  moreFailed: "Download more did not finish; the message was not changed.",
   restartGateway: "Rich Paste's backend is out of date: restart the gateway to turn on this update.",
   imagesFailed: (nums) => `Image ${list(nums, ", ")} could not be downloaded; kept as a link.`,
   imagesTooBig: (nums) => `Image ${list(nums, ", ")} is over the size limit; kept as a link.`,
@@ -74,6 +80,7 @@ var en = {
   convertFailed: "Could not convert to Markdown.",
   sentAsIs: "Sent as pasted; this conversion was cancelled.",
   undoEdited: "The converted text was edited since, so it was not undone.",
+  undoAmbiguous: "The same converted text is in the message twice, so it is unclear which to undo; nothing was changed.",
   blockGone: "That block is gone; nothing was replaced.",
   pickImage: "Choose another image",
   pickFile: "Choose another file",
@@ -104,6 +111,7 @@ var en = {
   copyFailed: "Copy failed; you can cut this block in the text and paste it instead.",
   shotsRemoved: (labels) => `The attachment of ${labels.map((l) => `“${l}”`).join(", ")} was removed, so the sent message leaves it out.`,
   longGone: "The Markdown for this paste is gone (the cache may have been cleared); it will be sent as Desktop's plain-text attachment.",
+  longNotUsed: "This long paste went as plain text: its Markdown could not be attached.",
   folderMissing: "Could not open the folder (maybe no image has been downloaded yet).",
   // composer rows
   downloading: (done, total) => `Downloading images ${done}/${total}`,
@@ -115,7 +123,6 @@ var en = {
   undo: "Undo",
   cleanedReason: (removed) => `Kept the article only: removed ${removed} characters of navigation, comments and the like`,
   restoreFull: "Restore full page",
-  fullTooBig: "The full page is too large; only the article can be used",
   restoring: "Restoring the full page",
   restoreEdited: "The converted text was edited since, so the full page was not restored.",
   restoreFailed: "Could not restore the full page; the article version stays.",
@@ -223,6 +230,12 @@ var zh = {
   missedSize: "图片未下载（超出单张大小上限）",
   missedFailed: "图片下载失败",
   sessionSwitched: "会话已切换，转换结果没有写入",
+  switchedMarker: "会话已切换，附件块没有加进去",
+  switchedTranscript: "会话已切换，转写结果没有写入",
+  switchedImages: "会话已切换，下载的图片没有写入",
+  switchedUndo: "会话已切换，没有撤销",
+  switchedRemove: "会话已切换，图片没有移除",
+  moreFailed: "再下载没有完成，输入框没有改动",
   restartGateway: "富粘贴的后端还是旧版本：重启网关后，这次更新的功能才生效。",
   imagesFailed: (nums) => `第 ${list(nums, "、")} 张图下载失败，保留为链接`,
   imagesTooBig: (nums) => `第 ${list(nums, "、")} 张超出单张大小上限，保留为链接`,
@@ -232,6 +245,7 @@ var zh = {
   convertFailed: "转为 Markdown 失败",
   sentAsIs: "已按原文发送，这次转换取消了",
   undoEdited: "转换后的内容已经改过，没有撤销",
+  undoAmbiguous: "输入框里有两份相同的转换内容，分不清是哪一份，没有撤销",
   blockGone: "没找到这个块，没有替换",
   pickImage: "换一张图片",
   pickFile: "换一个文件",
@@ -262,6 +276,7 @@ var zh = {
   copyFailed: "复制失败，可以直接剪切文字里的这个块再粘贴",
   shotsRemoved: (labels) => `「${labels.join("」「")}」的附件已删除，发出的消息里去掉了这个引用`,
   longGone: "这段的 Markdown 找不到了（缓存可能已清理），发送时会按 Desktop 的纯文字附件发出",
+  longNotUsed: "这段长内容按纯文字发出了：没能换成 Markdown",
   folderMissing: "打不开存放目录（可能还没下载过图片）",
   downloading: (done, total) => `正在下载图片 ${done}/${total}`,
   converting: "正在转为 Markdown",
@@ -272,7 +287,6 @@ var zh = {
   undo: "撤销",
   cleanedReason: (removed) => `已只留正文，去掉了 ${removed} 字导航、评论等`,
   restoreFull: "恢复全文",
-  fullTooBig: "全文太大，只能用正文",
   restoring: "正在恢复全文",
   restoreEdited: "转换后的内容已经改过，没有恢复全文",
   restoreFailed: "恢复全文失败，仍是正文版",
@@ -2145,16 +2159,7 @@ function prepareHtml(html, opts, deps = {}) {
   const main = whole ? extractMain(doc, deps) : null;
   if (main) {
     if (isTooLarge(main.html, main.doc)) return { kind: "tooBig" };
-    return {
-      kind: "whole",
-      target: main.html,
-      doc,
-      article: main.doc,
-      full: html,
-      removedChars: main.removedChars,
-      // U-DEC-3 as narrowed by QA16: the raw paste was accepted (≤ 2 MB, ≤ 20000 elements), so 恢复全文 is.
-      fullRestorable: true
-    };
+    return { kind: "whole", target: main.html, doc, article: main.doc, full: html, removedChars: main.removedChars };
   }
   return isTooLarge(html, doc) ? { kind: "tooBig" } : { kind: "part", target: html, doc, judgedWhole: whole };
 }
@@ -2358,20 +2363,51 @@ function refTextFromHtml(html) {
   walk(doc.body ?? doc);
   return out.replace(/\u00a0/g, " ").trim();
 }
+function rowList(add = (list2, row) => [...list2, row]) {
+  const list2 = atom([]);
+  const swap = (prev, next2) => {
+    const rows = list2.get();
+    if (!rows.includes(prev)) return false;
+    list2.set(next2 ? rows.map((x) => x === prev ? next2 : x) : rows.filter((x) => x !== prev));
+    return true;
+  };
+  const drop = (gone) => {
+    const rows = list2.get();
+    const kept = rows.filter((row) => !gone(row));
+    if (kept.length !== rows.length) list2.set(kept);
+  };
+  const put = (row) => list2.set(add(list2.get(), row));
+  const own = (first, from) => {
+    let shown = first;
+    if (from === void 0 || !swap(from, first)) put(first);
+    return {
+      owns: () => shown !== null && list2.get().includes(shown),
+      show: (next2) => {
+        if (shown === null || !swap(shown, next2)) return false;
+        shown = next2;
+        return true;
+      }
+    };
+  };
+  return { list: list2, swap, drop, put, own };
+}
 var plugin_default = {
   id: PLUGIN_ID,
   name: "Rich Paste",
   register(ctx) {
     bindI18n(ctx.i18n);
     const settings = atom(readSettings(ctx.storage));
-    const hint = atom(null);
+    const hintRows = rowList((list2, row) => [...list2.filter((x) => x.mode === "busy" || x.sessionId !== row.sessionId), row]);
+    const hints = hintRows.list;
+    const { swap: swapHint, drop: dropHints, put: addHint, own: ownRow } = hintRows;
+    let hintIds = 0;
     const draftText = atom("");
-    let hintSeen = false;
+    const hintSeen = /* @__PURE__ */ new WeakSet();
     const focusedSession = () => host.state.focusedSessionId.get() ?? null;
     const pinnedAddress = () => host.state.focusedSessionId.get() ?? "new";
-    const stillActive = (address) => {
+    const stillActive = (address, switched = "sessionSwitched") => {
       if (pinnedAddress() === address) return true;
-      notify("warning", t("sessionSwitched"));
+      notify("warning", t(switched));
       return false;
     };
     const pendingRefs = [];
@@ -2389,6 +2425,70 @@ var plugin_default = {
     const downloaded = /* @__PURE__ */ new Set();
     const isOwnImage = (path) => downloaded.has(path) || isPluginCachePath(path) || pendingRefs.some((r) => r.kind === "image" && r.path === path);
     const readDraft = async (sessionId) => await host.composer.getDraft(sessionId) ?? "";
+    const sends = /* @__PURE__ */ new Map();
+    const sendsIn = (address) => sends.get(address) ?? 0;
+    const running = /* @__PURE__ */ new Set();
+    const startRun = (sessionId, announce = false) => {
+      const run = { sessionId, announce };
+      const at = sendsIn(sessionId);
+      running.add(run);
+      return { live: () => sendsIn(sessionId) === at, end: () => {
+        running.delete(run);
+      } };
+    };
+    const STALE = Symbol("stale");
+    const draftQueues = /* @__PURE__ */ new Map();
+    const inDraftQueue = async (address, fn) => {
+      const before = draftQueues.get(address) ?? Promise.resolve();
+      let release;
+      const turn = new Promise((resolve) => {
+        release = resolve;
+      });
+      const tail = before.then(() => turn);
+      draftQueues.set(address, tail);
+      try {
+        await before;
+        return await fn();
+      } finally {
+        release();
+        if (draftQueues.get(address) === tail) draftQueues.delete(address);
+      }
+    };
+    const withDraft = async (address, live, job, switched = "sessionSwitched") => {
+      let warned = false;
+      const check = () => {
+        if (!live()) throw STALE;
+        if (pinnedAddress() !== address) {
+          if (!warned) notify("warning", t(switched));
+          warned = true;
+          throw STALE;
+        }
+      };
+      try {
+        return await inDraftQueue(address, async () => {
+          check();
+          return job({
+            read: async () => {
+              check();
+              const draft = await readDraft(address);
+              check();
+              return draft;
+            },
+            set: async (next2) => {
+              check();
+              return host.composer.setDraft(address, next2);
+            },
+            insert: async (text, mode) => {
+              check();
+              return host.composer.insertText(address, text, { mode });
+            }
+          });
+        });
+      } catch (err) {
+        if (err === STALE) return STALE;
+        throw err;
+      }
+    };
     const tip = atom(null);
     let tipDismissed = false;
     const checkBackend = async () => {
@@ -2412,6 +2512,7 @@ var plugin_default = {
       return found;
     };
     const restartMessage = () => t("restartGateway");
+    const cacheBody = (s = settings.get()) => ({ cache_dir: s.cache_dir || null, cleanup: fetchParams(s).cleanup });
     const updateSettings = (patch) => {
       const current = settings.get();
       const next2 = normalizeSettings({ ...current, ...patch });
@@ -2420,16 +2521,15 @@ var plugin_default = {
       settings.set(next2);
       for (const key of changed) ctx.storage.set(key, next2[key]);
     };
-    const setHint = (next2) => {
-      hintSeen = false;
-      hint.set(next2);
-    };
-    const checkHintAgainst = (draft) => {
-      const h = hint.get();
-      if (!h || h.mode === "busy" || h.long || h.sessionId !== pinnedAddress()) return;
-      const present = h.mode === "converted" ? Boolean(h.swap?.markdown) && draft.includes(h.swap.markdown) : Boolean(h.plain.trim()) && locatePasted(draft, h.plain) !== null;
-      if (present) hintSeen = true;
-      else if (hintSeen) setHint(null);
+    const hintById = (id) => hints.get().find((x) => x.id === id) ?? null;
+    const checkHintsAgainst = (draft) => {
+      const here = pinnedAddress();
+      dropHints((h) => {
+        if (h.mode === "busy" || h.long || h.error || h.sessionId !== here) return false;
+        const present = h.mode === "converted" ? Boolean(h.swap?.markdown) && draft.includes(h.swap.markdown) : Boolean(h.plain.trim()) && locatePasted(draft, h.plain) !== null;
+        if (present) hintSeen.add(h);
+        return !present && hintSeen.has(h);
+      });
     };
     let refreshing = false;
     const refreshDraft = async () => {
@@ -2439,7 +2539,7 @@ var plugin_default = {
         const live = await host.composer.getDraft(focusedSession());
         const text = live ?? "";
         if (text !== draftText.get()) draftText.set(text);
-        if (typeof live === "string") checkHintAgainst(live);
+        if (typeof live === "string") checkHintsAgainst(live);
         const a = audioHint.get();
         if (typeof live === "string" && a && !a.busy && a.sessionId === pinnedAddress()) {
           if (a.paths.some((path) => hasChip(live, "file", path))) audioSeen = true;
@@ -2450,7 +2550,7 @@ var plugin_default = {
         refreshing = false;
       }
     };
-    const downloadImages = async (srcs, s, live, cleanup, onProgress) => {
+    const downloadImages = async (srcs, s, live, onProgress) => {
       const map = {};
       const notes = {};
       const sizes = {};
@@ -2461,12 +2561,12 @@ var plugin_default = {
         if (live()) onProgress(done, srcs.length);
       };
       report();
-      await inPool(srcs, FETCH_CONCURRENCY, async (src, index) => {
+      await inPool(srcs, FETCH_CONCURRENCY, async (src) => {
         try {
           const res = await ctx.rest("/fetch-images", {
             method: "POST",
             // Chromium's clipboard HTML carries no source page URL, so no Referer is sent.
-            body: { ...params, urls: [src], limits: { ...params.limits, max_images: null }, cleanup: cleanup && index === 0 ? params.cleanup : { ...params.cleanup, auto_delete: false } },
+            body: { ...params, urls: [src], limits: { ...params.limits, max_images: null } },
             timeoutMs: FETCH_TIMEOUT_MS
           });
           const r = res.results?.[0];
@@ -2509,7 +2609,7 @@ var plugin_default = {
       try {
         const res = await ctx.rest("/save-markdown", {
           method: "POST",
-          body: { markdown, cache_dir: settings.get().cache_dir || null },
+          body: { markdown, ...cacheBody() },
           timeoutMs: FETCH_TIMEOUT_MS
         });
         return typeof res?.path === "string" && res.path ? res.path : null;
@@ -2523,72 +2623,100 @@ var plugin_default = {
       if (!path) return;
       setLongs(longPastes.get().map((l) => sameLong(l, entry) && l.markdown === entry.markdown ? { ...l, mdPath: path } : l));
     };
-    const leftover = atom(null);
-    let moreRun = null;
+    const sameSource = (a, b) => a.sessionId === b.sessionId && (a.long !== void 0 ? a.long === b.long : a.of !== void 0 && a.of === b.of);
+    const leftoverRows = rowList((list2, row) => [...list2.filter((x) => !sameSource(x, row)), row]);
+    const leftovers = leftoverRows.list;
+    const setLeftoverFor = (source, images) => {
+      const row = { ...source, images };
+      if (images.length) leftoverRows.put(row);
+      else leftoverRows.drop((x) => sameSource(x, row));
+    };
     const fetchMore = async (lo) => {
-      const run = { cancelled: false };
-      moreRun = run;
-      const live = () => !run.cancelled;
-      leftover.set({ ...lo, busy: { done: 0, total: lo.images.length } });
+      const { live, end } = startRun(lo.sessionId);
+      const mine = leftoverRows.own({ ...lo, busy: { done: 0, total: lo.images.length }, error: void 0 }, lo);
+      const settled = () => {
+        mine.show(null);
+      };
       try {
-        const { map, notes } = await downloadImages(lo.images.map((i) => i.src), settings.get(), live, false, (done, total) => {
-          leftover.set({ ...lo, busy: { done, total } });
+        const { map, notes } = await downloadImages(lo.images.map((i) => i.src), settings.get(), live, (done, total) => {
+          mine.show({ ...lo, busy: { done, total }, error: void 0 });
         });
         if (!live()) return;
-        if (!stillActive(lo.sessionId)) {
-          leftover.set(null);
+        if (!stillActive(lo.sessionId, "switchedImages")) {
+          settled();
           return;
         }
         const entry = lo.long !== void 0 ? longPastes.get().find((l) => l.sessionId === lo.sessionId && longId(l) === lo.long) : null;
         const entryMarkdown = entry ? await markdownOf(entry) : null;
         if (lo.long !== void 0 && (!entry || entryMarkdown === null)) {
-          leftover.set(null);
+          settled();
           return;
         }
-        let draft = entry ? entryMarkdown : await readDraft(lo.sessionId);
-        const h = entry ? null : hint.get();
-        const owner = h && h.mode === "converted" && h.sessionId === lo.sessionId && h.swap?.markdown ? h : null;
-        let start = 0;
-        let end = draft.length;
-        if (owner) {
-          start = draft.indexOf(owner.swap.markdown);
-          end = start + owner.swap.markdown.length;
-        }
-        const ownMarkdownOnce = !owner || start >= 0 && draft.indexOf(owner.swap.markdown, start + 1) < 0;
-        let part = ownMarkdownOnce ? draft.slice(start, end) : "";
-        let mismatch = !ownMarkdownOnce;
         const failed = [];
         const sized = [];
-        for (const image of lo.images) {
-          if (mismatch) break;
-          const from = linkFor(missedImageLabel("count"), image.alt, image.src);
-          const path = map[image.src];
-          const to = path ? markerFor(image.alt, path) : linkFor(missedImageLabel(notes[image.src]), image.alt, image.src);
-          if (!path) (notes[image.src] === "size" ? sized : failed).push(image.n);
-          if (part.includes(from)) part = part.replace(from, () => to);
-          else if (owner && draft.includes(from)) mismatch = true;
+        for (const image of lo.images) if (!map[image.src]) (notes[image.src] === "size" ? sized : failed).push(image.n);
+        const count = (text, part) => text.split(part).length - 1;
+        const fill = (draft, owner2, own = false) => {
+          let start = 0;
+          let stop = draft.length;
+          if (owner2) {
+            start = draft.indexOf(owner2.swap.markdown);
+            stop = start + owner2.swap.markdown.length;
+            if (start < 0 || draft.indexOf(owner2.swap.markdown, start + 1) >= 0) return null;
+          }
+          let part = draft.slice(start, stop);
+          for (const image of lo.images) {
+            const from = linkFor(missedImageLabel("count"), image.alt, image.src);
+            const path = map[image.src];
+            const to = path ? markerFor(image.alt, path) : linkFor(missedImageLabel(notes[image.src]), image.alt, image.src);
+            if (!owner2 && !own && lo.markdown !== void 0 && count(part, from) > count(lo.markdown, from)) return null;
+            if (part.includes(from)) part = part.replace(from, () => to);
+            else if (owner2 && draft.includes(from)) return null;
+          }
+          return { next: draft.slice(0, start) + part + draft.slice(stop), part };
+        };
+        let mismatch = false;
+        let owner = null;
+        if (entry) {
+          const filled = fill(entryMarkdown, null, true);
+          const updated = { ...entry, markdown: filled.next, images: entry.images + Object.keys(map).length, mdPath: null };
+          setLongs(longPastes.get().map((l) => l === entry ? updated : l));
+          void keepOnDisk(updated);
+        } else {
+          const wrote = await withDraft(lo.sessionId, live, async (d) => {
+            const draft = await d.read();
+            const h = lo.of === void 0 ? null : hintById(lo.of);
+            owner = h && h.mode === "converted" && h.sessionId === lo.sessionId && h.swap?.markdown ? h : null;
+            const filled = fill(draft, owner);
+            if (!filled) {
+              mismatch = true;
+              return;
+            }
+            if (await d.set(filled.next) && owner) {
+              const next2 = { ...owner, swap: { ...owner.swap, markdown: filled.part } };
+              if (swapHint(owner, next2) && hintSeen.has(owner)) hintSeen.add(next2);
+            }
+          }, "switchedImages");
+          if (wrote === STALE) {
+            settled();
+            return;
+          }
         }
         if (mismatch) {
           notify("warning", t("swapMismatch"));
-          if (hint.get() === owner) setHint(null);
+          if (owner) swapHint(owner, null);
           void refreshDraft();
-          leftover.set(null);
+          settled();
           return;
-        }
-        draft = draft.slice(0, start) + part + draft.slice(end);
-        if (entry) {
-          const updated = { ...entry, markdown: draft, images: entry.images + Object.keys(map).length, mdPath: null };
-          setLongs(longPastes.get().map((l) => l === entry ? updated : l));
-          void keepOnDisk(updated);
-        } else if (await host.composer.setDraft(lo.sessionId, draft) && owner && hint.get() === owner) {
-          hint.set({ ...owner, swap: { ...owner.swap, markdown: part } });
         }
         if (failed.length) notify("warning", t("imagesFailed", failed));
         if (sized.length) notify("info", t("imagesTooBig", sized));
         void refreshDraft();
-        leftover.set(null);
+        settled();
+      } catch {
+        if (live()) mine.show({ ...lo, busy: void 0, error: t("moreFailed") });
       } finally {
-        if (moreRun === run) moreRun = null;
+        end();
       }
     };
     const render = async (html, live, onProgress) => {
@@ -2598,7 +2726,7 @@ var plugin_default = {
       const sources = allImages.filter((src) => /^(https?:|data:image\/)/i.test(src));
       const failed = allImages.flatMap((src, i) => sources.includes(src) ? [] : [i + 1]);
       const allowed = sources.slice(0, s.limit_images ? Math.min(s.max_images, MAX_IMAGES_PER_PASTE) : MAX_IMAGES_PER_PASTE);
-      const { map, notes, sizes } = await downloadImages(allowed, s, live, true, onProgress);
+      const { map, notes, sizes } = await downloadImages(allowed, s, live, onProgress);
       const small = smallImages(sizes, Object.keys(map));
       small.forEach((src) => {
         delete map[src];
@@ -2625,15 +2753,12 @@ var plugin_default = {
       if (r.sizeSkipped.length) notify("info", t("imagesTooBig", r.sizeSkipped));
       if (r.small) notify("info", t("smallSkipped", r.small));
     };
-    const running = /* @__PURE__ */ new Set();
     const convert = async (h, auto) => {
-      const run = { sessionId: h.sessionId, cancelled: false };
-      running.add(run);
-      const live = () => !run.cancelled;
-      setHint({ ...h, mode: "busy" });
+      const { live, end } = startRun(h.sessionId, true);
+      const row = ownRow({ ...h, mode: "busy" }, h);
       try {
         const r = await render(h.source ?? h.html, live, (done, total) => {
-          setHint({ ...h, mode: "busy", progress: { done, total } });
+          row.show({ ...h, mode: "busy", progress: { done, total } });
         });
         if (!r) return;
         const { markdown, countSkipped } = r;
@@ -2653,83 +2778,69 @@ var plugin_default = {
           setLongs([...longPastes.get().filter((l) => !sameLong(l, entry)), entry]);
           void keepOnDisk(entry);
           reportImages(r);
-          leftover.set(countSkipped.length ? { sessionId: h.sessionId, images: countSkipped, long: longId(entry) } : null);
-          setHint(null);
+          setLeftoverFor({ sessionId: h.sessionId, long: longId(entry) }, countSkipped);
+          row.show(null);
           return;
         }
-        if (!stillActive(h.sessionId)) {
-          setHint(null);
-          return;
-        }
-        const draft = await readDraft(h.sessionId);
-        const range = h.plain.trim() ? locatePasted(draft, h.plain) : null;
-        const replaced = range ? await host.composer.setDraft(h.sessionId, replaceRange(draft, range, markdown)) : false;
-        const original = range && replaced ? draft.slice(range.start, range.end) : "";
-        if (!replaced) {
-          await host.composer.insertText(h.sessionId, markdown, { mode: "block" });
+        let original = "";
+        const wrote = await withDraft(h.sessionId, live, async (d) => {
+          const draft = await d.read();
+          const range = h.plain.trim() ? locatePasted(draft, h.plain) : null;
+          if (range && await d.set(replaceRange(draft, range, markdown))) {
+            original = draft.slice(range.start, range.end);
+            return;
+          }
+          await d.insert(markdown, "block");
           notify("info", h.plain.trim() ? t("appendedNoOriginal") : t("appended"));
+        });
+        if (wrote === STALE) {
+          row.show(null);
+          return;
         }
         reportImages(r);
-        leftover.set(countSkipped.length ? { sessionId: h.sessionId, images: countSkipped } : null);
+        setLeftoverFor({ sessionId: h.sessionId, of: h.id, markdown }, countSkipped);
         void refreshDraft();
-        setHint(auto || h.cleaned ? { ...h, mode: "converted", swap: { markdown, original } } : null);
+        row.show(auto || h.cleaned ? { ...h, mode: "converted", swap: { markdown, original } } : null);
       } catch (err) {
         if (!live()) return;
-        setHint(null);
+        row.show(null);
         try {
           host.notifyError(err, t("convertFailed"));
         } catch {
           notify("error", t("convertFailed"));
         }
       } finally {
-        running.delete(run);
+        end();
       }
     };
     const restoreFull = async (h) => {
       const cleaned = h.cleaned;
       const swap = h.swap;
-      if (!cleaned?.restorable || !swap) return;
-      const run = { sessionId: h.sessionId, cancelled: false };
-      running.add(run);
-      const live = () => !run.cancelled;
-      let shown = { ...h, mode: "busy", restoring: true };
-      setHint(shown);
-      const show = (next2) => {
-        if (hint.get() !== shown) return;
-        setHint(next2);
-        shown = next2;
-      };
+      if (!cleaned || !swap) return;
+      const { live, end } = startRun(h.sessionId, true);
+      const row = ownRow({ ...h, mode: "busy", restoring: true }, h);
+      const show = row.show;
       try {
         const r = await render(cleaned.full, live, (done, total) => show({ ...h, mode: "busy", restoring: true, progress: { done, total } }));
         if (!r) return;
-        if (!stillActive(h.sessionId)) {
-          show(null);
+        const outcome = await withDraft(h.sessionId, live, async (d) => {
+          const draft = await d.read();
+          const at = draft.lastIndexOf(swap.markdown);
+          if (at < 0) return "gone";
+          if (draft.indexOf(swap.markdown) !== at) return "twice";
+          return await d.set(replaceRange(draft, { start: at, end: at + swap.markdown.length }, r.markdown)) ? "done" : "refused";
+        });
+        if (outcome === STALE) {
+          if (live()) show(null);
           return;
         }
-        const draft = await readDraft(h.sessionId);
-        if (!live()) return;
-        if (!stillActive(h.sessionId)) {
-          show(null);
-          return;
-        }
-        const at = draft.lastIndexOf(swap.markdown);
-        if (at < 0) {
-          notify("warning", t("restoreEdited"));
-          show(null);
-          return;
-        }
-        if (draft.indexOf(swap.markdown) !== at) {
-          notify("warning", t("restoreAmbiguous"));
-          show(h);
-          return;
-        }
-        if (!await host.composer.setDraft(h.sessionId, replaceRange(draft, { start: at, end: at + swap.markdown.length }, r.markdown))) {
-          notify("warning", t("restoreEdited"));
-          show(h);
+        if (outcome !== "done") {
+          notify("warning", t(outcome === "twice" ? "restoreAmbiguous" : "restoreEdited"));
+          show(outcome === "gone" ? null : h);
           return;
         }
         reportImages(r);
-        if (hint.get() === shown) leftover.set(r.countSkipped.length ? { sessionId: h.sessionId, images: r.countSkipped } : null);
+        if (row.owns()) setLeftoverFor({ sessionId: h.sessionId, of: h.id, markdown: r.markdown }, r.countSkipped);
         void refreshDraft();
         show({ ...h, mode: "converted", html: cleaned.full, source: void 0, cleaned: void 0, swap: { markdown: r.markdown, original: swap.original } });
       } catch {
@@ -2737,15 +2848,13 @@ var plugin_default = {
         show(h);
         notify("error", t("restoreFailed"));
       } finally {
-        running.delete(run);
+        end();
       }
     };
     const restoreLong = async (l) => {
       const cleaned = l.cleaned;
-      if (!cleaned?.restorable || longRestoring.get()) return;
-      const run = { sessionId: l.sessionId, cancelled: false };
-      running.add(run);
-      const live = () => !run.cancelled;
+      if (!cleaned || longRestoring.get()) return;
+      const { live, end } = startRun(l.sessionId, true);
       longRestoring.set({ entry: l });
       const current = () => longPastes.get().find((x) => sameLong(x, l) && x.savedAt === l.savedAt);
       try {
@@ -2761,26 +2870,26 @@ var plugin_default = {
         const updated = { ...entry, markdown: r.markdown, mdPath: path, images: r.images, cleaned: void 0 };
         setLongs(longPastes.get().map((x) => x === entry ? updated : x));
         reportImages(r);
-        const lo = leftover.get();
-        if (!lo || lo.long === longId(updated)) leftover.set(r.countSkipped.length ? { sessionId: l.sessionId, images: r.countSkipped, long: longId(updated) } : null);
+        setLeftoverFor({ sessionId: l.sessionId, long: longId(updated) }, r.countSkipped);
       } catch {
         if (live()) notify("error", t("restoreFailed"));
       } finally {
-        running.delete(run);
+        end();
         if (longRestoring.get()?.entry === l) longRestoring.set(null);
       }
     };
     const withLongPastes = async (draft, longs) => {
       const attachments = Array.isArray(draft.attachments) ? draft.attachments : [];
       const candidates = attachments.filter((a) => a && a.kind === "file" && typeof a.path === "string" && PASTE_FILE_RE.test(a.path));
-      if (!candidates.length) return draft;
+      if (!candidates.length) return { draft, failed: [] };
       let files;
       try {
         files = (await ctx.rest("/paste-files", { method: "POST", body: { paths: candidates.map((a) => a.path) }, timeoutMs: DIGEST_TIMEOUT_MS })).files ?? {};
       } catch (err) {
         if (is404(err)) void checkBackend();
-        return draft;
+        return { draft, failed: longs };
       }
+      const failed = [];
       const replaced = /* @__PURE__ */ new Set();
       const parts = [];
       const fits = (long, info) => {
@@ -2792,6 +2901,7 @@ var plugin_default = {
         const mine = norm(long.tail);
         return !!tail && (mine.endsWith(tail) || tail.endsWith(mine));
       };
+      const unreadable = candidates.some((a) => !files[a.path]);
       for (const long of longs) {
         let match;
         for (const a of candidates) {
@@ -2799,15 +2909,21 @@ var plugin_default = {
           if (!info || replaced.has(a) || !fits(long, info)) continue;
           if (!match || Math.abs(info.chars - long.chars) < Math.abs(files[match.path].chars - long.chars)) match = a;
         }
-        if (!match) continue;
+        if (!match) {
+          if (unreadable) failed.push(long);
+          continue;
+        }
         const markdown = await markdownOf(long);
-        if (markdown === null) continue;
+        if (markdown === null) {
+          failed.push(long);
+          continue;
+        }
         replaced.add(match);
         parts.push(markdown);
       }
-      if (!parts.length) return draft;
+      if (!parts.length) return { draft, failed };
       const text = [draft.text.trimEnd(), ...parts].filter(Boolean).join("\n\n");
-      return { ...draft, text, attachments: attachments.filter((a) => !replaced.has(a)) };
+      return { draft: { ...draft, text, attachments: attachments.filter((a) => !replaced.has(a)) }, failed };
     };
     const notifyAfterSend = (kind, message) => {
       ctx.setTimeout(() => notify(kind, message), SEND_NOTE_DELAY_MS);
@@ -2820,30 +2936,36 @@ var plugin_default = {
         }
       }, 0);
     };
-    const onSend = () => {
-      const address = pinnedAddress();
-      const mine = [...running].filter((run) => run.sessionId === address && !run.cancelled);
-      mine.forEach((run) => {
-        run.cancelled = true;
-        running.delete(run);
-      });
-      if (mine.length) notifyAfterSend("info", t("sentAsIs"));
-      if (hint.get()?.sessionId === address) setHint(null);
-      if (leftover.get()?.sessionId === address) {
-        if (moreRun) moreRun.cancelled = true;
-        leftover.set(null);
-      }
+    const onSend = (address) => {
+      sends.set(address, sendsIn(address) + 1);
+      const mine = [...running].filter((run) => run.sessionId === address);
+      mine.forEach((run) => running.delete(run));
+      if (mine.some((run) => run.announce)) notifyAfterSend("info", t("sentAsIs"));
+      dropHints((h) => h.sessionId === address);
+      leftoverRows.drop((lo) => lo.sessionId === address);
     };
-    const undo = async (h) => {
-      setHint(null);
-      if (leftover.get()?.sessionId === h.sessionId) leftover.set(null);
-      if (h.swap) {
-        const draft = await readDraft(h.sessionId);
-        const at = h.swap.markdown ? draft.lastIndexOf(h.swap.markdown) : -1;
-        if (at < 0) notify("warning", t("undoEdited"));
-        else if (await host.composer.setDraft(h.sessionId, replaceRange(draft, { start: at, end: at + h.swap.markdown.length }, h.swap.original))) {
-          setHint({ ...h, mode: "offer", swap: void 0, reason: void 0 });
-        }
+    const undo = async (shownAs) => {
+      const h = hintById(shownAs.id) ?? shownAs;
+      const swap = h.swap;
+      let outcome = "gone";
+      if (swap?.markdown) {
+        const { live, end } = startRun(h.sessionId);
+        const res = await withDraft(h.sessionId, live, async (d) => {
+          const draft = await d.read();
+          const at = draft.indexOf(swap.markdown);
+          if (at < 0) return "gone";
+          if (draft.lastIndexOf(swap.markdown) !== at) return "twice";
+          return await d.set(replaceRange(draft, { start: at, end: at + swap.markdown.length }, swap.original)) ? "done" : "refused";
+        }, "switchedUndo").finally(end);
+        if (res === STALE) return;
+        outcome = res;
+      }
+      const current = hintById(h.id) ?? h;
+      if (outcome === "done") {
+        leftoverRows.drop((lo) => lo.sessionId === h.sessionId && lo.of === h.id);
+        swapHint(current, { ...h, mode: "offer", swap: void 0, reason: void 0, error: void 0 });
+      } else if (current.mode === "converted") {
+        swapHint(current, { ...current, error: t(outcome === "twice" ? "undoAmbiguous" : "undoEdited") });
       }
       void refreshDraft();
     };
@@ -2860,11 +2982,6 @@ var plugin_default = {
       }
     };
     const asList = (chips) => chips.map((c) => `- ${c}`).join("\n");
-    const placeList = async (sessionId, chips) => {
-      if (!stillActive(sessionId)) return;
-      await host.composer.insertText(sessionId, asList(chips), { mode: "block" });
-      void refreshDraft();
-    };
     const pasteboardEntries = async (names) => {
       if (!names.length) return [];
       try {
@@ -2891,7 +3008,7 @@ var plugin_default = {
         try {
           const res = await ctx.rest("/to-png", {
             method: "POST",
-            body: { path: a.path, cache_dir: s.cache_dir || null },
+            body: { path: a.path, ...cacheBody(s) },
             timeoutMs: FETCH_TIMEOUT_MS
           });
           if (typeof res?.path === "string" && res.path) {
@@ -2914,7 +3031,7 @@ var plugin_default = {
         for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
         const res = await ctx.rest("/save-preview", {
           method: "POST",
-          body: { data_url: `data:${file.type || "image/png"};base64,${btoa(binary)}`, cache_dir: settings.get().cache_dir || null },
+          body: { data_url: `data:${file.type || "image/png"};base64,${btoa(binary)}`, ...cacheBody() },
           timeoutMs: FETCH_TIMEOUT_MS
         });
         return {
@@ -2982,11 +3099,19 @@ var plugin_default = {
       if (/HTTP 401|HTTP 403|api key/i.test(reason)) return t("sttBadKey");
       return reason.length > 120 ? `${reason.slice(0, 120)}…` : reason;
     };
-    const transcribePaths = async (sessionId, paths) => {
-      if (!await ensureConsent()) return;
-      audioHint.set({ sessionId, paths, busy: true });
+    const transcribe = async (offer) => {
+      if (offer.busy || audioHint.get() !== offer) return;
+      const { sessionId, paths } = offer;
+      const mine = { ...offer, busy: true };
+      audioHint.set(mine);
+      const { live, end } = startRun(sessionId);
       try {
+        if (!await ensureConsent()) {
+          if (audioHint.get() === mine) audioHint.set(offer);
+          return;
+        }
         for (const path of paths) {
+          if (!live()) return;
           let res;
           try {
             const model = settings.get().stt_model;
@@ -3005,108 +3130,103 @@ var plugin_default = {
             notify("info", t("noSpeech", basename(path)));
             continue;
           }
-          if (!stillActive(sessionId)) return;
-          const draft = await readDraft(sessionId);
-          const next2 = insertAfterChip(draft, "file", path, `
+          const wrote = await withDraft(sessionId, live, async (d) => {
+            const next2 = insertAfterChip(await d.read(), "file", path, `
 > ${t("transcriptQuote")}${transcript.split(/\r?\n/).join("\n> ")}
 `);
-          if (next2 === null) {
-            notify("warning", t("audioChipGone", basename(path)));
-            continue;
-          }
-          await host.composer.setDraft(sessionId, next2);
+            if (next2 === null) notify("warning", t("audioChipGone", basename(path)));
+            else await d.set(next2);
+          }, "switchedTranscript");
+          if (wrote === STALE) return;
           void refreshDraft();
         }
       } finally {
-        audioHint.set(null);
+        end();
+        if (audioHint.get() === mine) audioHint.set(null);
       }
     };
     const onPaste = (event) => {
       const data = event.clipboardData;
       if (!data || !isComposerTarget(event.target)) return;
       const sessionId = pinnedAddress();
+      const { live, end } = startRun(sessionId);
+      const settle = (work) => void work.finally(end);
       const html = data.getData("text/html") || "";
       const plain = data.getData("text/plain") || "";
       const fileItems = Array.from(data.items || []).filter((item) => item.kind === "file");
       const imageItems = fileItems.filter((item) => item.type.startsWith("image/"));
-      const placeNow = async (text) => {
-        if (!stillActive(sessionId)) return;
-        if (!await host.composer.insertText(sessionId, text, { mode: "inline" })) notify("warning", t("markerFailed"));
-        void refreshDraft();
-      };
-      const place = (text) => {
-        ctx.setTimeout(() => void placeNow(text), 0);
+      const placeChips = async (d, chips) => {
+        if (chips.length > 1) await d.insert(asList(chips), "block");
+        else if (!await d.insert(chips[0], "inline")) notify("warning", t("markerFailed"));
       };
       const names = fileItems.map((item) => item.getAsFile()?.name || "").filter(Boolean);
       const imageFiles = imageItems.map((item) => item.getAsFile());
       if (imageItems.length > 0) {
-        ctx.setTimeout(() => {
-          void (async () => {
-            const first = countScreenshots(await readDraft(sessionId)) + 1;
-            const shots = imageItems.map((_item, i) => screenshotChip(first + i));
-            imageFiles.forEach((file, i) => {
+        ctx.setTimeout(() => settle((async () => {
+          const saves = imageFiles.map((file) => savePreview(file));
+          const restEntries = (await pasteboardEntries(names)).slice(imageItems.length);
+          if (!live()) return;
+          const rest = chipsFor(restEntries);
+          const placed = await withDraft(sessionId, live, async (d) => {
+            const first = countScreenshots(await d.read()) + 1;
+            saves.forEach((saved, i) => {
               const key = shotKey(sessionId, first + i);
               screenshotDigests.delete(key);
-              void savePreview(file).then((saved) => {
-                if (saved?.sha256) screenshotDigests.set(key, saved.sha256);
+              void saved.then((res) => {
+                if (res?.sha256 && live()) screenshotDigests.set(key, res.sha256);
               });
             });
-            const restEntries = (await pasteboardEntries(names)).slice(imageItems.length);
-            const rest = chipsFor(restEntries);
-            if (shots.length + rest.length > 1) await placeList(sessionId, [...shots, ...rest]);
-            else await placeNow(shots[0]);
-            offerTranscription(sessionId, restEntries);
-          })();
-        }, 0);
+            await placeChips(d, [...imageItems.map((_item, i) => screenshotChip(first + i)), ...rest]);
+          }, "switchedMarker");
+          if (placed === STALE) return;
+          void refreshDraft();
+          offerTranscription(sessionId, restEntries);
+        })()), 0);
         return;
       }
       if (fileItems.length > 0) {
         const direct = finderPaths(data);
-        void (async () => {
+        settle((async () => {
           const entries = direct.length ? direct.map((path) => ({ path, isDir: false })) : await pasteboardEntries(names);
+          if (!live()) return;
           if (!entries.length) {
             notify("info", tip.get() === "restart" ? restartMessage() : t("noFilePath", names[0] || t("thisFile")));
             return;
           }
           const chips = chipsFor(entries);
-          const text = chips.length > 1 ? asList(chips) : chips[0];
-          if (!stillActive(sessionId)) return;
-          const draft = plain.trim() ? await readDraft(sessionId) : "";
-          const range = draft ? locatePasted(draft, plain) : null;
-          if (range && await host.composer.setDraft(sessionId, replaceRange(draft, range, text))) {
-            void refreshDraft();
-            offerTranscription(sessionId, entries);
-            return;
-          }
-          if (chips.length > 1) await placeList(sessionId, chips);
-          else place(text);
+          const placed = await withDraft(sessionId, live, async (d) => {
+            const draft = plain.trim() ? await d.read() : "";
+            const range = draft ? locatePasted(draft, plain) : null;
+            if (range && await d.set(replaceRange(draft, range, chips.length > 1 ? asList(chips) : chips[0]))) return;
+            if (chips.length === 1) await new Promise((resolve) => {
+              ctx.setTimeout(resolve, 0);
+            });
+            await placeChips(d, chips);
+          }, "switchedMarker");
+          if (placed === STALE) return;
+          void refreshDraft();
           offerTranscription(sessionId, entries);
-        })();
+        })());
         return;
       }
       if (!html && hasRefChips(plain)) {
-        ctx.setTimeout(() => {
-          void (async () => {
-            if (!stillActive(sessionId)) return;
-            await host.composer.setDraft(sessionId, await readDraft(sessionId));
-            void refreshDraft();
-          })();
-        }, 0);
+        ctx.setTimeout(() => settle(withDraft(sessionId, live, async (d) => {
+          await d.set(await d.read());
+          void refreshDraft();
+        }, "switchedMarker")), 0);
         return;
       }
+      end();
       if (!html) return;
       if (html.includes("data-ref-text")) {
         const restored = refTextFromHtml(html);
         if (restored && restored !== plain.trim()) {
-          ctx.setTimeout(() => {
-            void (async () => {
-              if (!stillActive(sessionId)) return;
-              const draft = await readDraft(sessionId);
-              const range = locatePasted(draft, plain);
-              if (range) await host.composer.setDraft(sessionId, replaceRange(draft, range, restored));
-              void refreshDraft();
-            })();
-          }, 0);
+          ctx.setTimeout(() => settle(withDraft(sessionId, live, async (d) => {
+            const draft = await d.read();
+            const range = locatePasted(draft, plain);
+            if (range) await d.set(replaceRange(draft, range, restored));
+            void refreshDraft();
+          }, "switchedMarker")), 0);
           return;
         }
       }
@@ -3127,8 +3247,9 @@ var plugin_default = {
       const decision = pasteDecision(shape, settings.get().convert_mode);
       if (decision.action === "none") return;
       const long = plain.trim().length > DESKTOP_LONG_PASTE_CHARS;
-      const cleaned = prepared.kind === "whole" ? { full: prepared.full, removedChars: prepared.removedChars, restorable: prepared.fullRestorable } : null;
+      const cleaned = prepared.kind === "whole" ? { full: prepared.full, removedChars: prepared.removedChars } : null;
       const next2 = {
+        id: ++hintIds,
         mode: "offer",
         sessionId,
         html: prepared.target,
@@ -3141,7 +3262,7 @@ var plugin_default = {
       if (decision.action === "auto") {
         ctx.setTimeout(() => void convert({ ...next2, reason: decision.reason === "always" ? void 0 : decision.reason }, true), 0);
       } else {
-        setHint(next2);
+        addHint(next2);
       }
     };
     if (typeof document.createElement === "function" && document.head) {
@@ -3157,7 +3278,10 @@ var plugin_default = {
       }
     }, { capture: true });
     ctx.addEventListener(document, "keydown", (event) => {
-      if (event.key === "Escape" && hint.get()?.mode !== "busy") setHint(null);
+      if (event.key !== "Escape" || !isComposerTarget(event.target)) return;
+      if (split.get() !== null || consent.get() !== null) return;
+      const here = pinnedAddress();
+      dropHints((h) => h.mode !== "busy" && h.sessionId === here);
     }, { capture: true });
     let cancelInputRefresh = null;
     ctx.addEventListener(document, "input", (event) => {
@@ -3169,16 +3293,10 @@ var plugin_default = {
     ctx.setInterval(() => {
       if (document.visibilityState !== "hidden") void refreshDraft();
     }, STRIP_REFRESH_MS);
-    const restoreControls = (restorable, onRestore) => restorable ? [jsx(Button, { type: "button", size: "xs", variant: "text", className: "rp-link", onClick: onRestore, children: t("restoreFull") })] : [
-      jsx(Button, { type: "button", size: "xs", variant: "text", disabled: true, title: t("fullTooBig"), onClick: () => {
-      }, children: t("restoreFull") }),
-      jsx("span", { children: t("fullTooBig") })
-    ];
-    function Underside() {
-      const h = useValue(hint);
-      const focused = useValue(host.state.focusedSessionId);
-      if (!h || h.sessionId !== (focused ?? "new")) return null;
+    const restoreButton = (onRestore) => jsx(Button, { type: "button", size: "xs", variant: "text", className: "rp-link", onClick: onRestore, children: t("restoreFull") });
+    function hintRow(h) {
       const row = "flex items-center gap-2 px-1 py-0.5 text-xs text-(--ui-text-tertiary)";
+      const current = () => hintById(h.id) ?? h;
       if (h.mode === "busy") {
         const p = h.progress;
         return jsx("div", {
@@ -3186,7 +3304,7 @@ var plugin_default = {
           role: "status",
           style: { ...LINE, color: "var(--ui-accent)" },
           children: h.restoring ? restoringText(p) : busyText(p && p.total ? t("downloading", p.done, p.total) : t("converting"), t("enterSendsOriginal"))
-        });
+        }, h.id);
       }
       if (h.mode === "converted") {
         const c = h.cleaned;
@@ -3194,17 +3312,21 @@ var plugin_default = {
           className: row,
           style: LINE,
           children: [
-            jsx("span", { children: c ? t("cleanedReason", c.removedChars) : h.reason ? t("autoConverted") : t("converted") }),
-            ...c ? restoreControls(c.restorable, () => {
+            h.error ? jsx("span", { role: "alert", children: h.error }) : jsx("span", { children: c ? t("cleanedReason", c.removedChars) : h.reason ? t("autoConverted") : t("converted") }),
+            ...c ? [restoreButton(() => {
               backToComposer();
-              void restoreFull(h);
-            }) : [],
+              void restoreFull(current());
+            })] : [],
             jsx(Button, { type: "button", size: "xs", variant: "text", onClick: () => {
               backToComposer();
-              void undo(h);
-            }, children: t("undo") })
+              void undo(current());
+            }, children: t("undo") }),
+            ...h.error ? [jsx(Button, { type: "button", size: "xs", variant: "text", onClick: () => {
+              swapHint(current(), null);
+              backToComposer();
+            }, children: t("dismiss") })] : []
           ]
-        });
+        }, h.id);
       }
       return jsxs("div", {
         className: row,
@@ -3212,23 +3334,34 @@ var plugin_default = {
         children: [
           jsx(Button, { type: "button", size: "xs", variant: "secondary", onClick: () => {
             backToComposer();
-            void convert(h, false);
+            void convert(current(), false);
           }, children: t("toMarkdown") }),
           jsx(Button, { type: "button", size: "xs", variant: "text", onClick: () => {
-            setHint(null);
+            swapHint(current(), null);
             backToComposer();
           }, children: t("dismiss") }),
           jsx("span", { children: h.summary })
         ]
-      });
+      }, h.id);
+    }
+    function Underside() {
+      const all = useValue(hints);
+      const focused = useValue(host.state.focusedSessionId);
+      const mine = all.filter((h) => h.sessionId === (focused ?? "new"));
+      if (!mine.length) return null;
+      if (mine.length === 1) return hintRow(mine[0]);
+      return jsx("div", { style: LINE, children: mine.map(hintRow) });
     }
     function TopStrip() {
       const text = useValue(draftText);
       const items = localImageMarkers(text).filter((item) => isOwnImage(item.path));
       if (!items.length) return null;
       const remove2 = async (path) => {
-        const sessionId = focusedSession();
-        await host.composer.setDraft(sessionId, removeMarkers(await readDraft(sessionId), path));
+        const address = pinnedAddress();
+        const { live, end } = startRun(address);
+        await withDraft(address, live, async (d) => {
+          await d.set(removeMarkers(await d.read(), path));
+        }, "switchedRemove").finally(end);
         void refreshDraft();
       };
       return jsxs("div", {
@@ -3350,7 +3483,7 @@ var plugin_default = {
         }
         const reason = jsx("span", { children: t("cleanedReason", l.cleaned.removedChars) });
         if (restoring) return [reason];
-        return [reason, ...restoreControls(l.cleaned.restorable, () => {
+        return [reason, restoreButton(() => {
           backToComposer();
           void restoreLong(l);
         })];
@@ -3360,8 +3493,8 @@ var plugin_default = {
         children: mine.map((l) => jsxs("div", {
           className: row,
           children: [
-            jsx("span", { children: t("longPaste", l.chars, l.images) }),
-            ...cleanedParts(l),
+            l.failed ? jsx("span", { role: "alert", children: t("longNotUsed") }) : jsx("span", { children: t("longPaste", l.chars, l.images) }),
+            ...l.failed ? [] : cleanedParts(l),
             jsx(Button, {
               type: "button",
               size: "xs",
@@ -3380,14 +3513,15 @@ var plugin_default = {
               variant: "text",
               onClick: () => {
                 setLongs(longPastes.get().filter((x) => x !== l));
-                if (leftover.get()?.long === longId(l)) leftover.set(null);
+                leftoverRows.drop((lo) => lo.sessionId === l.sessionId && lo.long === longId(l));
                 backToComposer();
               },
-              children: t("backToPlain")
+              // A row that only reports a failed send offers 忽略: the message has gone already.
+              children: t(l.failed ? "dismiss" : "backToPlain")
             }),
             // The plugin cannot see Desktop's attachments, so a removed .txt leaves this row behind;
             // 收起 lets the user put it away (the send matches the .txt anyway, 11-08).
-            jsx(Button, {
+            ...l.failed ? [] : [jsx(Button, {
               type: "button",
               size: "xs",
               variant: "text",
@@ -3396,43 +3530,45 @@ var plugin_default = {
                 backToComposer();
               },
               children: t("collapse")
-            })
+            })]
           ]
         }, longId(l)))
       });
     }
     function MoreImages() {
-      const lo = useValue(leftover);
+      const all = useValue(leftovers);
       const focused = useValue(host.state.focusedSessionId);
       const text = useValue(draftText);
       const longs = useValue(longPastes);
-      if (!lo || lo.sessionId !== (focused ?? "new")) return null;
-      const linksLeft = lo.long !== void 0 ? longs.some((l) => l.sessionId === lo.sessionId && longId(l) === lo.long) : lo.images.some((i) => text.includes(linkFor(missedImageLabel("count"), i.alt, i.src)));
-      if (!lo.busy && !linksLeft) return null;
       const row = "flex items-center gap-2 px-1 py-0.5 text-xs text-(--ui-text-tertiary)";
-      if (lo.busy) {
-        return jsx("div", { className: row, role: "status", style: { ...LINE, color: "var(--ui-accent)" }, children: busyText(t("downloading", lo.busy.done, lo.busy.total), t("enterSendsDraft")) });
-      }
-      return jsxs("div", {
+      const rows = all.filter((lo) => {
+        if (lo.sessionId !== (focused ?? "new")) return false;
+        if (lo.busy) return true;
+        return lo.long !== void 0 ? longs.some((l) => l.sessionId === lo.sessionId && longId(l) === lo.long) : lo.images.some((i) => text.includes(linkFor(missedImageLabel("count"), i.alt, i.src)));
+      }).map((lo, i) => lo.busy ? jsx("div", { className: row, role: "status", style: { ...LINE, color: "var(--ui-accent)" }, children: busyText(t("downloading", lo.busy.done, lo.busy.total), t("enterSendsDraft")) }, i) : jsxs("div", {
         className: row,
         style: LINE,
         children: [
-          jsx("span", { children: t("overLimit", lo.images.map((i) => i.n)) }),
+          lo.error ? jsx("span", { role: "alert", children: lo.error }) : jsx("span", { children: t("overLimit", lo.images.map((i2) => i2.n)) }),
           jsx(Button, { type: "button", size: "xs", variant: "secondary", onClick: () => void fetchMore(lo), children: t("downloadMore", lo.images.length) }),
           jsx(Button, { type: "button", size: "xs", variant: "text", onClick: () => {
-            leftover.set(null);
+            leftoverRows.swap(lo, null);
             backToComposer();
           }, children: t("dismiss") })
         ]
-      });
+      }, i));
+      if (!rows.length) return null;
+      return rows.length === 1 ? rows[0] : jsx("div", { style: LINE, children: rows });
     }
     function BusyBar() {
-      const h = useValue(hint);
-      const lo = useValue(leftover);
+      const all = useValue(hints);
+      const los = useValue(leftovers);
       const focused = useValue(host.state.focusedSessionId);
       const here = focused ?? "new";
-      const converting = h && h.mode === "busy" && h.sessionId === here;
-      const fetching = lo?.busy && lo.sessionId === here;
+      const h = all.filter((x) => x.mode === "busy" && x.sessionId === here).pop();
+      const lo = los.filter((x) => x.busy && x.sessionId === here).pop();
+      const converting = Boolean(h);
+      const fetching = Boolean(lo);
       if (!converting && !fetching) return null;
       const p = converting ? h.progress : lo.busy;
       const fraction = p && p.total ? Math.max(0.06, p.done / p.total) : null;
@@ -3459,7 +3595,7 @@ var plugin_default = {
             children: [
               jsx(Button, { type: "button", size: "xs", variant: "secondary", onClick: () => {
                 backToComposer();
-                void transcribePaths(h.sessionId, h.paths);
+                void transcribe(h);
               }, children: t("transcribe") }),
               jsx(Button, { type: "button", size: "xs", variant: "text", onClick: () => {
                 audioHint.set(null);
@@ -3508,10 +3644,18 @@ var plugin_default = {
         handler: async (draft) => {
           const address = pinnedAddress();
           const longs = longPastes.get().filter((l) => l.sessionId === address);
-          onSend();
+          onSend(address);
           if (longs.length) {
-            setLongs(longPastes.get().filter((l) => l.sessionId !== address));
-            draft = await withLongPastes(draft, longs);
+            let res;
+            try {
+              res = await withLongPastes(draft, longs);
+            } catch {
+              res = { draft, failed: longs };
+            }
+            draft = res.draft;
+            const among = (list2, l) => list2.some((x) => sameLong(x, l));
+            setLongs(longPastes.get().flatMap((l) => !among(longs, l) ? [l] : among(res.failed, l) ? [{ ...l, failed: true, hidden: false }] : []));
+            if (res.failed.length) notifyAfterSend("warning", t("longNotUsed"));
           }
           const { draft: unchipped, used, dropped } = chipsToMarkers(draft, pendingRefs, await shotTargets(draft, address));
           forgetShots(address);
@@ -3522,6 +3666,17 @@ var plugin_default = {
         }
       }
     });
+    const NUMBER_SAVE_MS = 400;
+    const pendingNumber = /* @__PURE__ */ new Map();
+    const saveNumberSoon = (field, value) => {
+      if (!Number.isFinite(normalizeCount(value, NaN))) return;
+      pendingNumber.get(field)?.();
+      pendingNumber.delete(field);
+      pendingNumber.set(field, ctx.setTimeout(() => {
+        pendingNumber.delete(field);
+        updateSettings({ [field]: value });
+      }, NUMBER_SAVE_MS));
+    };
     function NumberInput({ field, unit }) {
       const value = useValue(settings)[field];
       const [draft, setDraft] = useState(String(value));
@@ -3533,8 +3688,13 @@ var plugin_default = {
             className: "w-20",
             inputMode: "numeric",
             value: draft,
-            onChange: (e) => setDraft(e.target.value),
+            onChange: (e) => {
+              setDraft(e.target.value);
+              saveNumberSoon(field, e.target.value);
+            },
             onBlur: () => {
+              pendingNumber.get(field)?.();
+              pendingNumber.delete(field);
               updateSettings({ [field]: draft });
               setDraft(String(settings.get()[field]));
             }

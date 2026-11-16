@@ -108,7 +108,7 @@ The plugin never changes your Hermes configuration.
 | Whole-page pastes keep the article only | On | When off, a whole page converts in full, as in 0.2.1 |
 | Limit images per paste | Off | When on: at most N images (default 10); the rest stay as links. When off, a paste still downloads at most 50 on its own; **Download N more** fetches the rest |
 | Limit image size | Off | When on: largest size per image in MB (default 10). The backend never keeps an image over 20 MB |
-| Delete downloaded images automatically | On | Deletes cache folders older than the retention days, only the plugin's own dated folders |
+| Delete downloaded images automatically | On | Deletes cache folders older than the retention days, only the plugin's own dated folders. Checked when the plugin writes to the cache, at most once an hour |
 | Keep for (days) | 7 | |
 | Folder | `$HERMES_HOME/cache/rich-paste/` | Images go in `rich-paste-cache/<date>/` under it. A folder outside your home directory is ignored by the backend |
 | Local transcription model | Follow Hermes | base (~150 MB), small (~490 MB), turbo (~1.6 GB); local transcription only |
@@ -118,11 +118,17 @@ The plugin never changes your Hermes configuration.
 - **Network:** the backend downloads the images of pages *you* paste, over http(s) only. It refuses
   loopback, private, link-local, multicast and reserved addresses, checks every redirect again,
   downloads at most 50 images per paste on its own (more only when you click **Download N more**)
-  and at most 20 MB per image, and keeps only PNG, JPEG, GIF, WebP (and SVG,
-  rasterised). A blocked hotlink (403) is retried once with the image's own site as Referer.
-  Behind an HTTP proxy, or a fake-IP proxy such as Clash or Surge (which resolves every name to
-  `198.18.x.x`, allowed only when it comes from DNS), the proxy decides the real destination, so
-  only addresses written in the URL itself can be checked. No other network calls, no telemetry.
+  and at most 20 MB per image, gives each image 15 seconds in total (name lookup, redirects and
+  download), and keeps only PNG, JPEG, GIF, WebP (SVG and
+  AVIF are converted to PNG). A blocked hotlink (403) is retried once with the image's own site as Referer.
+  Behind an HTTP(S) proxy the backend still looks up each image's host on this machine first and
+  refuses it if any answer is a blocked address; only then does the proxy fetch it, and the proxy's
+  own lookup is not checked. So this machine must be able to resolve host names even behind a
+  proxy: if it cannot, the image stays a link and the backend reports `network_error:host_not_resolved`
+  (`network_error:proxy_not_resolved` when it is the proxy's own name that does not resolve).
+  With a fake-IP proxy such as Clash or Surge (which resolves every name to `198.18.x.x`, allowed
+  only when it comes from DNS), the proxy decides the real destination, so only addresses written
+  in the URL itself can be checked. No other network calls, no telemetry.
 - **Shell command:** when a paste contains files, the backend runs `/usr/bin/osascript` once
   (3-second timeout) to read the file URLs on the macOS clipboard (`public.file-url`, at most 20). It
   does not read clipboard text or images.
@@ -159,13 +165,17 @@ The plugin never changes your Hermes configuration.
   order, so if you also removed its attachment and added another image with +, the label can
   point at that image.
 - Web content over 512 KB or 20,000 elements is not converted ("too large"). For a whole-page paste the
-  limits apply to the article; the raw HTML may be up to 2 MB. A whole page with more than 20,000
-  elements can be used as its article only (**Restore full page** is unavailable).
+  512 KB limit applies to the article and the raw HTML may be up to 2 MB; a paste with more than 20,000
+  elements is refused, whole page or not.
 - Telling a whole page from a partial selection is a heuristic (does the paste start and end like site
   navigation or a footer); it can be wrong on pages it has not seen. If too much went, **Restore full page**.
 - Automatic deletion removes cached files only; old chats that showed those images cannot show them
   after the retention period. Replies already given are not affected.
 - When Desktop talks to a remote Hermes, web images are downloaded on the remote machine.
+- A long paste (over 3,000 characters, which Desktop attaches as a `.txt`) is swapped for its Markdown
+  when you send. If the plugin backend cannot read that attachment, or the saved Markdown was removed
+  from the cache, the message goes with Desktop's plain `.txt`: a notice says so, and the long-paste row
+  stays with the reason.
 - The send preview is a strip above the composer, not cards in the attachment bar: the plugin SDK
   has no way to add attachment cards.
 

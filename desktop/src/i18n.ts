@@ -46,6 +46,12 @@ export const en: Messages = {
 
   // notices
   sessionSwitched: 'You switched chats; the converted text was not written.',
+  switchedMarker: 'You switched chats; the attachment block was not added.',
+  switchedTranscript: 'You switched chats; the transcript was not added.',
+  switchedImages: 'You switched chats; the downloaded images were not written.',
+  switchedUndo: 'You switched chats; nothing was undone.',
+  switchedRemove: 'You switched chats; the image was not removed.',
+  moreFailed: 'Download more did not finish; the message was not changed.',
   restartGateway: 'Rich Paste\'s backend is out of date: restart the gateway to turn on this update.',
   imagesFailed: (nums: number[]) => `Image ${list(nums, ', ')} could not be downloaded; kept as a link.`,
   imagesTooBig: (nums: number[]) => `Image ${list(nums, ', ')} is over the size limit; kept as a link.`,
@@ -55,6 +61,7 @@ export const en: Messages = {
   convertFailed: 'Could not convert to Markdown.',
   sentAsIs: 'Sent as pasted; this conversion was cancelled.',
   undoEdited: 'The converted text was edited since, so it was not undone.',
+  undoAmbiguous: 'The same converted text is in the message twice, so it is unclear which to undo; nothing was changed.',
   blockGone: 'That block is gone; nothing was replaced.',
   pickImage: 'Choose another image',
   pickFile: 'Choose another file',
@@ -86,6 +93,7 @@ export const en: Messages = {
   copyFailed: 'Copy failed; you can cut this block in the text and paste it instead.',
   shotsRemoved: (labels: string[]) => `The attachment of ${labels.map(l => `“${l}”`).join(', ')} was removed, so the sent message leaves it out.`,
   longGone: 'The Markdown for this paste is gone (the cache may have been cleared); it will be sent as Desktop\'s plain-text attachment.',
+  longNotUsed: 'This long paste went as plain text: its Markdown could not be attached.',
   folderMissing: 'Could not open the folder (maybe no image has been downloaded yet).',
 
   // composer rows
@@ -98,7 +106,6 @@ export const en: Messages = {
   undo: 'Undo',
   cleanedReason: (removed: number) => `Kept the article only: removed ${removed} characters of navigation, comments and the like`,
   restoreFull: 'Restore full page',
-  fullTooBig: 'The full page is too large; only the article can be used',
   restoring: 'Restoring the full page',
   restoreEdited: 'The converted text was edited since, so the full page was not restored.',
   restoreFailed: 'Could not restore the full page; the article version stays.',
@@ -213,6 +220,12 @@ export const zh: Messages = {
   missedFailed: '图片下载失败',
 
   sessionSwitched: '会话已切换，转换结果没有写入',
+  switchedMarker: '会话已切换，附件块没有加进去',
+  switchedTranscript: '会话已切换，转写结果没有写入',
+  switchedImages: '会话已切换，下载的图片没有写入',
+  switchedUndo: '会话已切换，没有撤销',
+  switchedRemove: '会话已切换，图片没有移除',
+  moreFailed: '再下载没有完成，输入框没有改动',
   restartGateway: '富粘贴的后端还是旧版本：重启网关后，这次更新的功能才生效。',
   imagesFailed: (nums: number[]) => `第 ${list(nums, '、')} 张图下载失败，保留为链接`,
   imagesTooBig: (nums: number[]) => `第 ${list(nums, '、')} 张超出单张大小上限，保留为链接`,
@@ -222,6 +235,7 @@ export const zh: Messages = {
   convertFailed: '转为 Markdown 失败',
   sentAsIs: '已按原文发送，这次转换取消了',
   undoEdited: '转换后的内容已经改过，没有撤销',
+  undoAmbiguous: '输入框里有两份相同的转换内容，分不清是哪一份，没有撤销',
   blockGone: '没找到这个块，没有替换',
   pickImage: '换一张图片',
   pickFile: '换一个文件',
@@ -253,6 +267,7 @@ export const zh: Messages = {
   copyFailed: '复制失败，可以直接剪切文字里的这个块再粘贴',
   shotsRemoved: (labels: string[]) => `「${labels.join('」「')}」的附件已删除，发出的消息里去掉了这个引用`,
   longGone: '这段的 Markdown 找不到了（缓存可能已清理），发送时会按 Desktop 的纯文字附件发出',
+  longNotUsed: '这段长内容按纯文字发出了：没能换成 Markdown',
   folderMissing: '打不开存放目录（可能还没下载过图片）',
 
   downloading: (done: number, total: number) => `正在下载图片 ${done}/${total}`,
@@ -264,7 +279,6 @@ export const zh: Messages = {
   undo: '撤销',
   cleanedReason: (removed: number) => `已只留正文，去掉了 ${removed} 字导航、评论等`,
   restoreFull: '恢复全文',
-  fullTooBig: '全文太大，只能用正文',
   restoring: '正在恢复全文',
   restoreEdited: '转换后的内容已经改过，没有恢复全文',
   restoreFailed: '恢复全文失败，仍是正文版',

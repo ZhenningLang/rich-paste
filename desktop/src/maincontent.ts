@@ -388,7 +388,7 @@ export type Prepared =
   | { kind: 'part'; target: string; doc: Document; judgedWhole: boolean }
   /** A whole page: the article goes in; `full` is kept for 恢复全文. `doc` is the page as pasted (whether
    *  to convert is decided on it, as in 0.2.1); `article` is what gets converted. */
-  | { kind: 'whole'; target: string; doc: Document; article: Document; full: string; removedChars: number; fullRestorable: boolean }
+  | { kind: 'whole'; target: string; doc: Document; article: Document; full: string; removedChars: number }
 
 /** Every paste, the 转为 Markdown button and the bench go through here (U-BEH-5/6). The paste is parsed
  *  once; Readability works on a copy; a partial selection costs only the rule-K pass on top of 0.2.1 (QA14).
@@ -412,11 +412,8 @@ export function prepareHtml(html: string, opts: PrepareOptions, deps: ExtractDep
   const main = whole ? extractMain(doc, deps) : null
   if (main) {
     if (isTooLarge(main.html, main.doc)) return { kind: 'tooBig' }
-    return {
-      kind: 'whole', target: main.html, doc, article: main.doc, full: html, removedChars: main.removedChars,
-      // U-DEC-3 as narrowed by QA16: the raw paste was accepted (≤ 2 MB, ≤ 20000 elements), so 恢复全文 is.
-      fullRestorable: true
-    }
+    // U-DEC-3 as narrowed by QA16: the raw paste was accepted (≤ 2 MB, ≤ 20000 elements), so 恢复全文 always is.
+    return { kind: 'whole', target: main.html, doc, article: main.doc, full: html, removedChars: main.removedChars }
   }
   return isTooLarge(html, doc) ? { kind: 'tooBig' } : { kind: 'part', target: html, doc, judgedWhole: whole }
 }
