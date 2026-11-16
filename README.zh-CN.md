@@ -3,7 +3,16 @@
 把网页、截图、文件粘进 Hermes Desktop，按你想的样子带进对话：标题、链接、列表、表格、代码变成
 Markdown；发给模型时，每张图**放在它在文字里的位置**，而不是全堆在消息末尾。
 
-[English](README.md)
+[![Rich Paste for Hermes Agent](assets/catalog/banner.png)](https://richpaste.app)
+
+**官网：** [richpaste.app](https://richpaste.app) · [English](README.md) · 已上架
+[Hermes 插件目录](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/rich-paste.yaml)
+
+```bash
+hermes plugins install rich-paste && hermes gateway restart
+```
+
+装好后在 Hermes Desktop 里打开它的桌面部分（**Capabilities → Plugins**），再点 **Reload desktop plugins**。详见下文「安装」。
 
 ## 为什么要做
 
@@ -46,7 +55,7 @@ Hermes 每轮用户消息的结构是「所有文字在前，所有图在后」�
 ## 安装
 
 ```bash
-hermes plugins install rich-paste            # 进入插件目录之后
+hermes plugins install rich-paste            # 从插件目录安装
 # 或直接从本仓库装：
 hermes plugins install ZhenningLang/rich-paste
 ```

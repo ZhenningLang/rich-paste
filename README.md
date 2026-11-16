@@ -1,10 +1,20 @@
 # Rich Paste for Hermes
 
+[![Rich Paste for Hermes Agent](assets/catalog/banner.png)](https://richpaste.app)
+
 Paste a web page, a screenshot or a file into Hermes Desktop and it arrives the way you meant it:
 headings, links, lists, tables and code as Markdown, and every image placed **where it sits in your
 text** when the message reaches the model, instead of piled up at the end.
 
-[中文说明](README.zh-CN.md)
+**Website:** [richpaste.app](https://richpaste.app) · [中文说明](README.zh-CN.md) · listed in the
+[Hermes plugin catalog](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/rich-paste.yaml)
+
+```bash
+hermes plugins install rich-paste && hermes gateway restart
+```
+
+Then turn on its desktop half in Hermes Desktop (**Capabilities → Plugins**) and run
+**Reload desktop plugins**. Details under [Install](#install).
 
 ## Why
 
@@ -61,7 +71,7 @@ The interface is in English, and in Chinese when Desktop's language is Chinese (
 ## Install
 
 ```bash
-hermes plugins install rich-paste            # once it is in the plugin catalog
+hermes plugins install rich-paste            # from the plugin catalog
 # or straight from this repository:
 hermes plugins install ZhenningLang/rich-paste
 ```
