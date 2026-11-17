@@ -24,7 +24,7 @@ export function summarizeDocument(doc: Document): HtmlSummary {
   const count = (selector: string) => doc.querySelectorAll(selector).length
   return {
     headings: count('h1, h2, h3, h4, h5, h6'),
-    images: count('img'),
+    images: count('img') + countBackgroundPictures(doc),
     links: count('a[href]'),
     lists: count('ul, ol'),
     tables: count('table'),
@@ -157,8 +157,140 @@ const strong = (content: string) => (content.trim() ? `**${content}**` : '')
 export function imageSource(node: ElementLike): string {
   const src = (node.getAttribute('src') || '').trim()
   const lazy = (node.getAttribute('data-src') || node.getAttribute('data-original') || '').trim()
-  if (lazy && /^https?:/i.test(lazy) && (!src || /^data:image\/(gif|svg)/i.test(src))) return lazy
-  return src || lazy
+  if (lazy && /^https?:/i.test(lazy) && (!src || /^data:image\/(gif|svg)/i.test(src))) return fullSizeImage(lazy)
+  return fullSizeImage(src || lazy)
+}
+
+/** 0.3.2: x.com shows a post's photos at a reduced size (name=small); the model gets the large one. Only
+ *  photos on pbs.twimg.com/media/ change (avatars and every other host are left as they are). */
+const TWIMG_MEDIA = /^(https:\/\/pbs\.twimg\.com\/media\/[^?#]+\?(?:[^#]*&)?name=)(?:thumb|small|medium|\d+x\d+)(?=&|#|$)/i
+export function fullSizeImage(src: string): string {
+  return src.replace(TWIMG_MEDIA, '$1large')
+}
+
+// ---- pictures drawn as CSS backgrounds (0.3.2, x.com) ----
+// x.com draws a post's photo as the background of a <div> inside an element labelled 「图像」/"Image", with no
+// <img> in the copy. Chrome writes computed styles inline, so the URL is in a style attribute. 取舍: only an
+// element the page marks as an image for screen readers (role="img" or aria-label) counts; an unlabelled
+// background is decoration (banners, textures). SVG and data: URLs are icons, not photos.
+
+type PictureNode = ElementLike & {
+  nodeName: string
+  textContent: string | null
+  parentNode: unknown
+  querySelector(s: string): unknown
+  querySelectorAll(s: string): ArrayLike<ElementLike>
+}
+const BACKGROUND_URL = /background-image\s*:\s*url\(\s*(["']?)(https?:\/\/[^"')\s]+)\1\s*\)/i
+const LABELLED = '[aria-label], [role="img"]'
+
+function backgroundUrl(el: ElementLike): string {
+  return BACKGROUND_URL.exec(el.getAttribute('style') || '')?.[2] ?? ''
+}
+
+/** The picture an element shows as a CSS background, or null (see the comment above). */
+export function backgroundPicture(node: unknown): { src: string; alt: string } | null {
+  const el = node as PictureNode
+  if (!el || typeof el.getAttribute !== 'function') return null
+  const label = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()
+  if (!label && el.getAttribute('role') !== 'img') return null
+  if ((el.textContent || '').trim() || el.querySelector('img')) return null
+  let src = backgroundUrl(el)
+  if (!src) {
+    for (const inner of Array.from(el.querySelectorAll('[style]'))) {
+      if ((src = backgroundUrl(inner))) break
+    }
+  }
+  if (!src || /\.svg(?:[?#]|$)/i.test(src)) return null
+  return { src: fullSizeImage(src), alt: label }
+}
+
+function insideBackgroundPicture(node: PictureNode): boolean {
+  for (let p = node.parentNode as PictureNode | null; p && typeof p.getAttribute === 'function'; p = p.parentNode as PictureNode | null) {
+    if (backgroundPicture(p)) return true
+  }
+  return false
+}
+
+/** Background pictures in a document; a labelled element inside another one is the same picture. */
+function countBackgroundPictures(doc: Document): number {
+  const labelled = Array.from(doc.querySelectorAll(LABELLED)) as unknown as PictureNode[]
+  return labelled.filter(el => backgroundPicture(el) && !insideBackgroundPicture(el)).length
+}
+
+/** True when the node is, or holds, a background picture. */
+function holdsBackgroundPicture(node: unknown): boolean {
+  const el = node as PictureNode
+  if (backgroundPicture(el)) return true
+  return typeof el.querySelectorAll === 'function' && Array.from(el.querySelectorAll(LABELLED)).some(inner => backgroundPicture(inner))
+}
+
+// ---- line breaks the page shows (0.3.2, x.com) ----
+// A post's text keeps its line breaks with white-space: pre-wrap, not with <p>/<br>; turndown collapses them
+// before any rule runs. They are swapped for a private-use character first and turned back into newlines after.
+
+const LINE_BREAK = '\uE002'
+const SHOWS_LINE_BREAKS = /white-space\s*:\s*(?:pre-wrap|pre-line|break-spaces)/i
+type TextWalk = { nodeType: number; nodeName: string; nodeValue: string | null; parentNode: TextWalk | null; childNodes: ArrayLike<TextWalk>; getAttribute?: (n: string) => string | null }
+
+/** The white-space a text node is shown with, from the inline styles above it; '' when none says. */
+function whiteSpaceOf(text: TextWalk, root: TextWalk): string {
+  for (let p = text.parentNode; p && p !== root.parentNode; p = p.parentNode) {
+    if (p.nodeName === 'PRE' || p.nodeName === 'CODE' || p.nodeName === 'TEXTAREA') return 'code'
+    const all = (p.getAttribute?.('style') || '').match(/white-space\s*:\s*[a-z-]+/gi)
+    const value = all ? all[all.length - 1].split(':')[1].trim().toLowerCase() : ''
+    if (value && value !== 'inherit') return value
+  }
+  return ''
+}
+
+/** Marks the line breaks of text shown with pre-wrap / pre-line / break-spaces; true when it marked any. */
+function markLineBreaks(root: TextWalk): boolean {
+  let marked = false
+  const visit = (node: TextWalk) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === 3) {
+        if (child.nodeValue?.includes('\n') && /^(?:pre-wrap|pre-line|break-spaces)$/.test(whiteSpaceOf(child, root))) {
+          child.nodeValue = child.nodeValue.replace(/\r?\n/g, LINE_BREAK)
+          marked = true
+        }
+      } else if (child.nodeType === 1) {
+        visit(child)
+      }
+    }
+  }
+  visit(root)
+  return marked
+}
+
+/** What turndown gets: the input as is, unless it has text shown with its line breaks. A string is then parsed
+ *  exactly as turndown parses one (inside <x-turndown>), so turndown sees the same tree; an element is copied,
+ *  never changed in place. */
+function withLineBreaks(html: string | Element): string | Element {
+  if (typeof html === 'string') {
+    if (!SHOWS_LINE_BREAKS.test(html) || typeof DOMParser === 'undefined') return html
+    const root = new DOMParser().parseFromString(`<x-turndown id="turndown-root">${html}</x-turndown>`, 'text/html').getElementById('turndown-root')
+    return root && markLineBreaks(root as unknown as TextWalk) ? root : html
+  }
+  if (!html || typeof html.cloneNode !== 'function') return html
+  const copy = html.cloneNode(true) as Element
+  return markLineBreaks(copy as unknown as TextWalk) ? copy : html
+}
+
+const restoreLineBreaks = (md: string) => (md.includes(LINE_BREAK) ? md.replace(/[ \t]*\uE002[ \t]*/g, '\n') : md)
+
+// ---- timestamp links (0.3.2, x.com) ----
+// A post's time is a link around <time datetime>; a selection that ends inside it leaves one character (「下」).
+
+/** 「2026-11-16 11:26 UTC」 for a link that holds nothing but a <time> with a datetime; '' otherwise. */
+function linkedTime(node: unknown): string {
+  const el = node as PictureNode
+  const time = el.querySelector?.('time') as (ElementLike & { textContent: string | null }) | null
+  if (!time || (time.textContent || '').trim() !== (el.textContent || '').trim()) return ''
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec((time.getAttribute('datetime') || '').trim())
+  if (!m) return ''
+  const zone = !m[3] ? '' : /^z$/i.test(m[3]) ? ' UTC' : ` ${m[3]}`
+  return `${m[1]} ${m[2]}${zone}`
 }
 
 function imageAlt(node: ElementLike): string {
@@ -285,7 +417,14 @@ function createService(onImage: (src: string, alt: string) => string): TurndownS
     fence: '```',
     emDelimiter: '*',
     strongDelimiter: '**',
-    linkStyle: 'inlined'
+    linkStyle: 'inlined',
+    // turndown drops an element with no text before any rule sees it; a background picture has none (0.3.2).
+    // Blank elements had no output before, so `content` is only ever a picture found inside.
+    blankReplacement: (content, node) => {
+      const picture = content.trim() ? null : backgroundPicture(node)
+      const md = content.trim() ? content.trim() : picture ? onImage(picture.src, picture.alt) : ''
+      return (node as unknown as { isBlock: boolean }).isBlock ? (md ? `\n\n${md}\n\n` : '\n\n') : md
+    }
   })
   // GFM minus its tables: those keep a headerless table as raw HTML (security F8) and break on
   // multi-line cells; the table rules below handle every table (dogfood 11-08, real sites).
@@ -351,14 +490,24 @@ function createService(onImage: (src: string, alt: string) => string): TurndownS
   })
   // Heading permalink anchors (GitHub's `<a class="anchor"><svg/></a>`) have no text: drop them.
   service.addRule('rich-paste-empty-link', {
-    filter: node => node.nodeName === 'A' && !(node.textContent || '').trim() && !(node as unknown as Element).querySelector?.('img'),
+    filter: node => node.nodeName === 'A' && !(node.textContent || '').trim() && !(node as unknown as Element).querySelector?.('img') && !holdsBackgroundPicture(node),
     replacement: () => ''
   })
   // 11-08 (Wikipedia): a link around nothing but an image (a thumbnail linking to its file page)
   // becomes the image alone — Desktop renders a web link as its label and drops an image inside it.
   service.addRule('rich-paste-image-link', {
-    filter: node => node.nodeName === 'A' && !(node.textContent || '').trim() && !!(node as unknown as Element).querySelector?.('img'),
-    replacement: content => content
+    filter: node => node.nodeName === 'A' && !(node.textContent || '').trim() && (!!(node as unknown as Element).querySelector?.('img') || holdsBackgroundPicture(node)),
+    replacement: (content, node) => {
+      if (content.trim()) return content
+      const picture = backgroundPicture(node)   // the link itself is the labelled element (0.3.2)
+      return picture ? onImage(picture.src, picture.alt) : ''
+    }
+  })
+  // 0.3.2: a link around nothing but a <time datetime> (a post's timestamp) shows the whole time.
+  service.addRule('rich-paste-time-link', {
+    filter: node => node.nodeName === 'A' && !/^\s*(?:javascript|vbscript):/i.test((node as unknown as ElementLike).getAttribute('href') || '') &&
+      !!(node as unknown as ElementLike).getAttribute('href') && !!linkedTime(node),
+    replacement: (_content, node) => `[${linkedTime(node)}](${((node as unknown as ElementLike).getAttribute('href') || '').replace(/([()])/g, '\\$1')})`
   })
   // 11-08: a citation marker links to a note that is not in the paste: keep its text ([30]) only.
   service.addRule('rich-paste-citation', {
@@ -434,8 +583,8 @@ export function convertHtml(html: string | Element): Converted {
   const markdown = createService((src, alt) => {
     images.push({ src, alt })
     return `${SLOT_OPEN}${images.length - 1}${SLOT_CLOSE}`
-  }).turndown(html || '')
-  return { markdown: quietRefs(midLineUnescape(markdown)), images }
+  }).turndown(withLineBreaks(html) || '')
+  return { markdown: quietRefs(midLineUnescape(restoreLineBreaks(markdown))), images }
 }
 
 /** Image sources in the order they appear in the converted Markdown. */

@@ -1510,7 +1510,7 @@ function summarizeDocument(doc) {
   const count = (selector) => doc.querySelectorAll(selector).length;
   return {
     headings: count("h1, h2, h3, h4, h5, h6"),
-    images: count("img"),
+    images: count("img") + countBackgroundPictures(doc),
     links: count("a[href]"),
     lists: count("ul, ol"),
     tables: count("table"),
@@ -1598,8 +1598,95 @@ var strong = (content) => content.trim() ? `**${content}**` : "";
 function imageSource(node) {
   const src = (node.getAttribute("src") || "").trim();
   const lazy = (node.getAttribute("data-src") || node.getAttribute("data-original") || "").trim();
-  if (lazy && /^https?:/i.test(lazy) && (!src || /^data:image\/(gif|svg)/i.test(src))) return lazy;
-  return src || lazy;
+  if (lazy && /^https?:/i.test(lazy) && (!src || /^data:image\/(gif|svg)/i.test(src))) return fullSizeImage(lazy);
+  return fullSizeImage(src || lazy);
+}
+var TWIMG_MEDIA = /^(https:\/\/pbs\.twimg\.com\/media\/[^?#]+\?(?:[^#]*&)?name=)(?:thumb|small|medium|\d+x\d+)(?=&|#|$)/i;
+function fullSizeImage(src) {
+  return src.replace(TWIMG_MEDIA, "$1large");
+}
+var BACKGROUND_URL = /background-image\s*:\s*url\(\s*(["']?)(https?:\/\/[^"')\s]+)\1\s*\)/i;
+var LABELLED = '[aria-label], [role="img"]';
+function backgroundUrl(el) {
+  return BACKGROUND_URL.exec(el.getAttribute("style") || "")?.[2] ?? "";
+}
+function backgroundPicture(node) {
+  const el = node;
+  if (!el || typeof el.getAttribute !== "function") return null;
+  const label = (el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+  if (!label && el.getAttribute("role") !== "img") return null;
+  if ((el.textContent || "").trim() || el.querySelector("img")) return null;
+  let src = backgroundUrl(el);
+  if (!src) {
+    for (const inner of Array.from(el.querySelectorAll("[style]"))) {
+      if (src = backgroundUrl(inner)) break;
+    }
+  }
+  if (!src || /\.svg(?:[?#]|$)/i.test(src)) return null;
+  return { src: fullSizeImage(src), alt: label };
+}
+function insideBackgroundPicture(node) {
+  for (let p = node.parentNode; p && typeof p.getAttribute === "function"; p = p.parentNode) {
+    if (backgroundPicture(p)) return true;
+  }
+  return false;
+}
+function countBackgroundPictures(doc) {
+  const labelled = Array.from(doc.querySelectorAll(LABELLED));
+  return labelled.filter((el) => backgroundPicture(el) && !insideBackgroundPicture(el)).length;
+}
+function holdsBackgroundPicture(node) {
+  const el = node;
+  if (backgroundPicture(el)) return true;
+  return typeof el.querySelectorAll === "function" && Array.from(el.querySelectorAll(LABELLED)).some((inner) => backgroundPicture(inner));
+}
+var LINE_BREAK = "";
+var SHOWS_LINE_BREAKS = /white-space\s*:\s*(?:pre-wrap|pre-line|break-spaces)/i;
+function whiteSpaceOf(text, root2) {
+  for (let p = text.parentNode; p && p !== root2.parentNode; p = p.parentNode) {
+    if (p.nodeName === "PRE" || p.nodeName === "CODE" || p.nodeName === "TEXTAREA") return "code";
+    const all = (p.getAttribute?.("style") || "").match(/white-space\s*:\s*[a-z-]+/gi);
+    const value = all ? all[all.length - 1].split(":")[1].trim().toLowerCase() : "";
+    if (value && value !== "inherit") return value;
+  }
+  return "";
+}
+function markLineBreaks(root2) {
+  let marked = false;
+  const visit = (node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === 3) {
+        if (child.nodeValue?.includes("\n") && /^(?:pre-wrap|pre-line|break-spaces)$/.test(whiteSpaceOf(child, root2))) {
+          child.nodeValue = child.nodeValue.replace(/\r?\n/g, LINE_BREAK);
+          marked = true;
+        }
+      } else if (child.nodeType === 1) {
+        visit(child);
+      }
+    }
+  };
+  visit(root2);
+  return marked;
+}
+function withLineBreaks(html) {
+  if (typeof html === "string") {
+    if (!SHOWS_LINE_BREAKS.test(html) || typeof DOMParser === "undefined") return html;
+    const root2 = new DOMParser().parseFromString(`<x-turndown id="turndown-root">${html}</x-turndown>`, "text/html").getElementById("turndown-root");
+    return root2 && markLineBreaks(root2) ? root2 : html;
+  }
+  if (!html || typeof html.cloneNode !== "function") return html;
+  const copy = html.cloneNode(true);
+  return markLineBreaks(copy) ? copy : html;
+}
+var restoreLineBreaks = (md) => md.includes(LINE_BREAK) ? md.replace(/[ \t]*\uE002[ \t]*/g, "\n") : md;
+function linkedTime(node) {
+  const el = node;
+  const time = el.querySelector?.("time");
+  if (!time || (time.textContent || "").trim() !== (el.textContent || "").trim()) return "";
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec((time.getAttribute("datetime") || "").trim());
+  if (!m) return "";
+  const zone = !m[3] ? "" : /^z$/i.test(m[3]) ? " UTC" : ` ${m[3]}`;
+  return `${m[1]} ${m[2]}${zone}`;
 }
 function imageAlt(node) {
   return (node.getAttribute("alt") || node.getAttribute("title") || "").replace(/\s+/g, " ").trim();
@@ -1728,7 +1815,18 @@ function createService(onImage) {
     fence: "```",
     emDelimiter: "*",
     strongDelimiter: "**",
-    linkStyle: "inlined"
+    linkStyle: "inlined",
+    // turndown drops an element with no text before any rule sees it; a background picture has none (0.3.2).
+    // Blank elements had no output before, so `content` is only ever a picture found inside.
+    blankReplacement: (content, node) => {
+      const picture = content.trim() ? null : backgroundPicture(node);
+      const md = content.trim() ? content.trim() : picture ? onImage(picture.src, picture.alt) : "";
+      return node.isBlock ? md ? `
+
+${md}
+
+` : "\n\n" : md;
+    }
   });
   service.use([highlightedCodeBlock, strikethrough, taskListItems]);
   addTableRules(service);
@@ -1791,12 +1889,20 @@ ${indent}`);
     }
   });
   service.addRule("rich-paste-empty-link", {
-    filter: (node) => node.nodeName === "A" && !(node.textContent || "").trim() && !node.querySelector?.("img"),
+    filter: (node) => node.nodeName === "A" && !(node.textContent || "").trim() && !node.querySelector?.("img") && !holdsBackgroundPicture(node),
     replacement: () => ""
   });
   service.addRule("rich-paste-image-link", {
-    filter: (node) => node.nodeName === "A" && !(node.textContent || "").trim() && !!node.querySelector?.("img"),
-    replacement: (content) => content
+    filter: (node) => node.nodeName === "A" && !(node.textContent || "").trim() && (!!node.querySelector?.("img") || holdsBackgroundPicture(node)),
+    replacement: (content, node) => {
+      if (content.trim()) return content;
+      const picture = backgroundPicture(node);
+      return picture ? onImage(picture.src, picture.alt) : "";
+    }
+  });
+  service.addRule("rich-paste-time-link", {
+    filter: (node) => node.nodeName === "A" && !/^\s*(?:javascript|vbscript):/i.test(node.getAttribute("href") || "") && !!node.getAttribute("href") && !!linkedTime(node),
+    replacement: (_content, node) => `[${linkedTime(node)}](${(node.getAttribute("href") || "").replace(/([()])/g, "\\$1")})`
   });
   service.addRule("rich-paste-citation", {
     filter: (node) => node.nodeName === "A" && /#cite_note-/.test(node.getAttribute("href") || ""),
@@ -1846,8 +1952,8 @@ function convertHtml(html) {
   const markdown = createService((src, alt) => {
     images.push({ src, alt });
     return `${SLOT_OPEN}${images.length - 1}${SLOT_CLOSE}`;
-  }).turndown(html || "");
-  return { markdown: quietRefs(midLineUnescape(markdown)), images };
+  }).turndown(withLineBreaks(html) || "");
+  return { markdown: quietRefs(midLineUnescape(restoreLineBreaks(markdown))), images };
 }
 function keptTarget(src) {
   if (/^https?:\/\//i.test(src)) return src;
