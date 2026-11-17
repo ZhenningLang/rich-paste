@@ -2397,6 +2397,7 @@ var PREVIEW_CSS = `
 .rp-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .rp-preview table { display: block; overflow-x: auto; }
 .rp-preview a, .rp-preview code { overflow-wrap: anywhere; word-break: break-word; }
+.rp-preview img { margin: 0; }
 `;
 var PLUGIN_CSS = BUSY_DOTS_CSS + "\n" + PREVIEW_CSS;
 var busyText = (text, after = "") => jsxs("span", { children: [text, jsx("span", { className: "rp-dots", "aria-hidden": true }), after] });

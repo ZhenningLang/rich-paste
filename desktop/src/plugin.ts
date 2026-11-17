@@ -177,7 +177,11 @@ const PREVIEW_CSS = `
 .rp-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .rp-preview table { display: block; overflow-x: auto; }
 .rp-preview a, .rp-preview code { overflow-wrap: anywhere; word-break: break-word; }
+.rp-preview img { margin: 0; }
 `
+// The last rule (0.3.2, owner 11-17): Typography's \`.prose :where(img) { margin: 2em 0 }\` slid the framed image
+// down out of its frame and over the next line. Desktop zeroes it only inside chat messages (styles.css,
+// #122100); the preview is not one. Scoped to the plugin's own class, not Desktop's markup (review 11-10).
 const PLUGIN_CSS = BUSY_DOTS_CSS + '\n' + PREVIEW_CSS
 
 /** 「正在…」 followed by the animated dots. */

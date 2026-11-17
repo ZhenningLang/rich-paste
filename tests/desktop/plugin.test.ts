@@ -923,6 +923,9 @@ test('dogfood 11-08: 预览 keeps everything within the window (no sideways scro
     assert.match(css, /\.rp-preview \{ overflow-x: hidden;/)
     assert.match(css, /\.rp-preview \* \{ max-width: 100%;/)
     assert.match(css, /\.rp-preview table \{ display: block; overflow-x: auto; \}/)
+    // 0.3.2 (owner 11-17, X post preview): Typography's `.prose img { margin: 2em 0 }` pushed the framed image
+    // below its frame and over the next line; Desktop zeroes it only inside chat messages.
+    assert.match(css, /\.rp-preview img \{ margin: 0; \}/)
     mock.composer.draft = '**需求**\n\n- 一条 ' + 'x'.repeat(400)
     listeners.input.forEach(fn => fn({ target: { isContentEditable: true }, inputType: 'insertText', data: 'x' }))
     await tick(350)
