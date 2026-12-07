@@ -7,8 +7,8 @@ import { test } from 'node:test'
 import domino from '@mixmark-io/domino'
 import { JSDOM } from 'jsdom'
 
-import { convertHtml, extractImageSources, htmlToMarkdown, pasteDecision, pasteShape, summarizeDocument } from '../../desktop/src/convert.ts'
-import { setLocale } from '../../desktop/src/i18n.ts'
+import { convertHtml, extractImageSources, htmlToMarkdown, pasteDecision, pasteShape, summarizeDocument } from '../../core/convert.ts'
+import { setLocale } from '../../core/i18n.ts'
 
 setLocale('zh')
 // The plugin parses with the browser's DOMParser; Node tests give it jsdom's.

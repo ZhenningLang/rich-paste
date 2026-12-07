@@ -7,9 +7,9 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { JSDOM } from 'jsdom'
 
-import { convertHtml, pasteDecision, pasteShape } from '../../desktop/src/convert.ts'
-import { setLocale } from '../../desktop/src/i18n.ts'
-import { conversionSource, prepareHtml } from '../../desktop/src/maincontent.ts'
+import { convertHtml, pasteDecision, pasteShape } from '../../core/convert.ts'
+import { setLocale } from '../../core/i18n.ts'
+import { conversionSource, prepareHtml } from '../../core/maincontent.ts'
 
 const [mode, file] = process.argv.slice(2)
 if (!['save', 'compare'].includes(mode) || !file) {

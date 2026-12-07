@@ -6,8 +6,8 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { JSDOM } from 'jsdom'
-import { en, setLocale, zh } from '../../desktop/src/i18n.ts'
-import { prepareHtml } from '../../desktop/src/maincontent.ts'
+import { en, setLocale, zh } from '../../core/i18n.ts'
+import { prepareHtml } from '../../core/maincontent.ts'
 
 setLocale('zh')
 

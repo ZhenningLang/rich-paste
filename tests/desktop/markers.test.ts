@@ -6,9 +6,9 @@ import { test } from 'node:test'
 import {
   applyDraftMarkers, chipsToMarkers, countAttachedMarkers, countScreenshots, refChip, screenshotChip, findMarkers, localImageMarkers, locatePasted, markerFor,
   removeMarkers, replaceRange, screenshotMarker
-} from '../../desktop/src/markers.ts'
+} from '../../core/markers.ts'
 import { legacyText, noCount } from './sent-view.ts'
-import { setLocale } from '../../desktop/src/i18n.ts'
+import { setLocale } from '../../core/i18n.ts'
 
 setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers English
 

@@ -34,7 +34,7 @@ import { atom, Button, COMPOSER_AREAS, Dialog, DialogContent, DialogTitle, host,
 import { useEffect, useState } from "react";
 import { jsx, jsxs } from "react/jsx-runtime";
 
-// desktop/src/i18n.ts
+// core/i18n.ts
 var list = (items, sep) => items.join(sep);
 var en = {
   pluginName: "Rich Paste",
@@ -1215,7 +1215,7 @@ function taskListItems(turndownService) {
   });
 }
 
-// desktop/src/markers.ts
+// core/markers.ts
 var MARKER_RE = /!\[([^[\]\n]*)\]\((?:<([^<>\n]+)>|([^()[\]\s]+))\)/g;
 var IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
 var CONVERTIBLE_EXT_RE = /\.(tiff?|heic|heif|bmp|avif)$/i;
@@ -1505,7 +1505,7 @@ function looksLikeMarkdown(text) {
   return MARKDOWN_SIGNS.some((re) => re.test(text));
 }
 
-// desktop/src/convert.ts
+// core/convert.ts
 function summarizeDocument(doc) {
   const count = (selector) => doc.querySelectorAll(selector).length;
   return {
@@ -1984,7 +1984,7 @@ function htmlToMarkdown(html, imageMap = {}) {
   return fillImages(convertHtml(html), imageMap);
 }
 
-// desktop/src/maincontent.ts
+// core/maincontent.ts
 var import_Readability = __toESM(require_Readability(), 1);
 var squeeze = (s) => (s || "").replace(/\s+/g, "");
 var RULE_K = Object.freeze({

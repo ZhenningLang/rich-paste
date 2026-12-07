@@ -9,14 +9,14 @@ import { atom, Button, COMPOSER_AREAS, Tip, Dialog, DialogContent, DialogTitle, 
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
-import { bindI18n, t } from './i18n.ts'
-import { convertHtml, describeSummary, fillImages, missedImageLabel, pasteDecision, pasteShape, smallImages, type SkipReason } from './convert.ts'
-import { conversionSource, prepareHtml, type Prepared } from './maincontent.ts'
+import { bindI18n, t } from '../../core/i18n.ts'
+import { convertHtml, describeSummary, fillImages, missedImageLabel, pasteDecision, pasteShape, smallImages, type SkipReason } from '../../core/convert.ts'
+import { conversionSource, prepareHtml, type Prepared } from '../../core/maincontent.ts'
 import {
   applyDraftMarkers, AUDIO_EXT_RE, basename, hasChip, chipsToMarkers, insertAfterChip, CONVERTIBLE_EXT_RE, countScreenshots, isImageFile, isPluginCachePath, localImageMarkers,
   locatePasted, refChip, removeMarkers, replaceRange, screenshotChip, VIDEO_EXT_RE, type Draft, type DraftAttachment, type PendingRef,
   hasRefChips, linkFor, looksLikeMarkdown, markerFor, screenshotChipNumbers, type ShotTarget
-} from './markers.ts'
+} from '../../core/markers.ts'
 import {
   DEFAULTS, fetchParams, normalizeCount, normalizeSettings, readSettings, STT_MODELS, type NumberKey, type RichPasteSettings, type StorageLike
 } from './settings.ts'

@@ -8,8 +8,8 @@ import Readability from '@mozilla/readability/Readability.js'
 
 import {
   extractMain, GATE_V2, isWholePage, MAX_EXTRACT_DEPTH, midDeletion, normText, pageFeatures, conversionSource, prepareHtml, RULE_K, wholePageRule, type PageFeatures
-} from '../../desktop/src/maincontent.ts'
-import { htmlToMarkdown, MAX_HTML_BYTES, MAX_HTML_ELEMENTS, MAX_RAW_HTML_BYTES } from '../../desktop/src/convert.ts'
+} from '../../core/maincontent.ts'
+import { htmlToMarkdown, MAX_HTML_BYTES, MAX_HTML_ELEMENTS, MAX_RAW_HTML_BYTES } from '../../core/convert.ts'
 
 const parse = (html: string) => new JSDOM(html).window.document
 const squeeze = (s: string | null | undefined) => (s || '').replace(/\s+/g, '')

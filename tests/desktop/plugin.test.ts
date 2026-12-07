@@ -8,9 +8,9 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { JSDOM } from 'jsdom'
-import { setLocale } from '../../desktop/src/i18n.ts'
-import { convertHtml, fillImages } from '../../desktop/src/convert.ts'
-import { prepareHtml } from '../../desktop/src/maincontent.ts'
+import { setLocale } from '../../core/i18n.ts'
+import { convertHtml, fillImages } from '../../core/convert.ts'
+import { prepareHtml } from '../../core/maincontent.ts'
 import { noCount } from './sent-view.ts'
 
 setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers English

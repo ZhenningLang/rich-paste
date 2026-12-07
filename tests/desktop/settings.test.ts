@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { DEFAULTS, fetchParams, normalizeCount, normalizeSettings, readSettings } from '../../desktop/src/settings.ts'
-import { setLocale } from '../../desktop/src/i18n.ts'
+import { setLocale } from '../../core/i18n.ts'
 
 setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers English
 
