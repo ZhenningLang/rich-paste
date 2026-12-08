@@ -183,8 +183,8 @@ The plugin never changes your Hermes configuration.
 
 ```bash
 npm install
-npm run build        # desktop/src → desktop/plugin.js (the bundle is committed)
-npm test             # node --test: converter snapshots, markers, middleware, plugin glue, i18n
+npm run build        # desktop/src + core → desktop/plugin.js (the bundle is committed)
+npm test             # node --test: converter snapshots, markers, middleware, plugin glue, i18n, CLI
 uv run --no-project --with pytest --with fastapi --with httpx --with pillow --with resvg-py python -m pytest tests
 hermes plugins validate . --install-deps
 bash verify.sh       # all of the above
