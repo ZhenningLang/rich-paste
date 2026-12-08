@@ -19,6 +19,10 @@ uv run --quiet --no-project --with 'pytest==9.*' --with fastapi --with httpx --w
 echo "== QA5 QA6 QA7 + SDK surface guard: node --test (convert snapshots, settings, markers, plugin glue, real SDK exports)"
 node --test tests/desktop/
 
+echo "== CLI: node --test tests/cli/ (private pasteboard only; the command line is not part of the Hermes plugin)"
+node --test tests/cli/
+node cli/build.mjs --check
+
 echo "== QA9: rebuilt desktop/plugin.js is byte-identical to the checked-in one"
 SNAP="$(mktemp)"
 RELEASE="$(mktemp -d)"
@@ -32,16 +36,16 @@ if ! cmp -s "$SNAP" desktop/plugin.js; then
 fi
 echo "QA9 ok: desktop/plugin.js up to date ($(wc -c < desktop/plugin.js | tr -d ' ') bytes)"
 
-# The release snapshot: the files git would ship (tracked plus new, not ignored), minus docs/, which is not
-# exported to the public repository; the users install this. docs/ holds third-party sample pages that the
-# security scan rightly flags, and they never reach a release (orchestrator ruling 2026-11-11).
+# The release snapshot: the files git would ship (tracked plus new, not ignored), minus docs/, cli/ and openclaw/.
+# docs/ holds third-party sample pages that the security scan rightly flags, and they never reach a release
+# (orchestrator ruling 2026-11-11). cli/ is the command-line tool, not part of the Hermes plugin.
 # openclaw/ stays out for the same reason it is not Hermes' at all: it is the OpenClaw plugin, a package
 # of its own with its own build and checks (openclaw/README.md).
-echo "== QA1: hermes plugins validate <release snapshot without docs/ and openclaw/> --install-deps"
-git ls-files -z --cached --others --exclude-standard | grep -zv '^docs/' | grep -zv '^openclaw/' \
+echo "== QA1: hermes plugins validate <release snapshot without docs/, cli/ or openclaw/> --install-deps"
+git ls-files -z --cached --others --exclude-standard | grep -zvE '^(docs/|cli/|openclaw/)' \
   | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done \
   | tar --null -T - -cf - | tar -xf - -C "$RELEASE"
-[ -f "$RELEASE/plugin.yaml" ] && [ -f "$RELEASE/desktop/plugin.js" ] && [ ! -e "$RELEASE/docs" ] && [ ! -e "$RELEASE/openclaw" ] \
+[ -f "$RELEASE/plugin.yaml" ] && [ -f "$RELEASE/desktop/plugin.js" ] && [ ! -e "$RELEASE/docs" ] && [ ! -e "$RELEASE/cli" ] && [ ! -e "$RELEASE/openclaw" ] \
   || { echo "FAIL QA1: release snapshot incomplete" >&2; exit 1; }
 VALIDATE_OUT="$(hermes plugins validate "$RELEASE" --install-deps 2>&1 || true)"
 printf '%s\n' "$VALIDATE_OUT" | grep -E '^(✓|✗|◆|  ·|Validation)' || true

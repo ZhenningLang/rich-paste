@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "build": "node desktop/build.mjs",
-    "test": "node --test tests/desktop/"
+    "build:cli": "node cli/build.mjs",
+    "test": "node --test tests/desktop/ tests/cli/"
   },
   "devDependencies": {
     "@mixmark-io/domino": "2.2.0",
