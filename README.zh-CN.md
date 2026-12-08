@@ -140,8 +140,8 @@ model:
 
 ```bash
 npm install
-npm run build        # desktop/src → desktop/plugin.js（打包产物提交进仓库）
-npm test             # node --test：转换器快照、记号、中间件、插件胶水、多语言
+npm run build        # desktop/src + core → desktop/plugin.js（打包产物提交进仓库）
+npm test             # node --test：转换器快照、记号、中间件、插件胶水、多语言、命令行
 uv run --no-project --with pytest --with fastapi --with httpx --with pillow --with resvg-py python -m pytest tests
 hermes plugins validate . --install-deps
 bash verify.sh       # 以上全部
