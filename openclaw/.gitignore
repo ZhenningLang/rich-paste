@@ -1,0 +1,4 @@
+# Build output of the OpenClaw half (npm run build regenerates it), and its dependencies.
+# node_modules/ is already ignored by the repository root; repeated here so the folder stands alone.
+node_modules/
+dist/
