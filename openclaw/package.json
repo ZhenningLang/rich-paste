@@ -1,0 +1,42 @@
+{
+  "name": "openclaw-rich-paste",
+  "version": "0.0.0",
+  "description": "Rich paste for the OpenClaw Control UI composer (interface-check skeleton).",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && openclaw plugins build",
+    "validate": "openclaw plugins validate --json",
+    "test": "node --test test/"
+  },
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "openclaw": ">=2026.12.3"
+  },
+  "dependencies": {
+    "typebox": "1.3.17"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "esbuild": "0.28.2",
+    "openclaw": "2026.12.3",
+    "typescript": "7.0.2"
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "controlUi": "./src/control-ui.ts",
+    "compat": {
+      "pluginApi": ">=2026.12.3"
+    },
+    "build": {
+      "openclawVersion": "2026.12.3"
+    }
+  }
+}
