@@ -1,0 +1,23 @@
+{
+  "id": "rich-paste",
+  "name": "Rich Paste",
+  "description": "Paste the clipboard into the composer as Markdown: files, images and web excerpts.",
+  "version": "0.0.0",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "uiCapabilities": [
+    "action"
+  ],
+  "controlUi": {
+    "entry": "dist/control-ui/c88a30b1d77c2a402a1f26774d00db9329cb26abe947d7e76656db5f359f1245/index.js"
+  },
+  "contracts": {
+    "tools": []
+  }
+}
