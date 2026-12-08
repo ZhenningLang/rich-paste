@@ -1,8 +1,8 @@
 // Composer 原文/预览 tabs (dogfood 11-07): when should the switch appear at all.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { looksLikeMarkdown } from '../../desktop/src/markers.ts'
-import { setLocale } from '../../desktop/src/i18n.ts'
+import { looksLikeMarkdown } from '../../core/markers.ts'
+import { setLocale } from '../../core/i18n.ts'
 
 setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers English
 

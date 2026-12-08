@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import domino from '@mixmark-io/domino'
 
-import { pasteDecision, pasteShape } from '../../desktop/src/convert.ts'
-import { setLocale } from '../../desktop/src/i18n.ts'
+import { pasteDecision, pasteShape } from '../../core/convert.ts'
+import { setLocale } from '../../core/i18n.ts'
 
 setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers English
 

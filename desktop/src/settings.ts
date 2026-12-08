@@ -1,6 +1,6 @@
 // Plugin settings (U-BEH-8): ten values in ctx.storage, normalised on read.
 
-import type { ConvertMode } from './convert.ts'
+import type { ConvertMode } from '../../core/convert.ts'
 
 export interface RichPasteSettings {
   /** smart (default, dogfood 11-07) / always / never. Replaces the old auto_convert switch. */

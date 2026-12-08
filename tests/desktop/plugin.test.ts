@@ -8,9 +8,9 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { JSDOM } from 'jsdom'
-import { setLocale } from '../../desktop/src/i18n.ts'
-import { convertHtml, fillImages } from '../../desktop/src/convert.ts'
-import { prepareHtml } from '../../desktop/src/maincontent.ts'
+import { setLocale } from '../../core/i18n.ts'
+import { convertHtml, fillImages } from '../../core/convert.ts'
+import { prepareHtml } from '../../core/maincontent.ts'
 import { noCount } from './sent-view.ts'
 
 setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers English
@@ -2270,8 +2270,10 @@ async function importBuilt(contents: string) {
 }
 let builtPlugin: Promise<{ built: any; builtMock: any }> | null = null
 const loadBuilt = () => (builtPlugin ??= importBuilt(readFileSync(`${root}desktop/plugin.js`, 'utf8')))
-/** 0.2.1 as released (commit 4e88dd5): its built plugin, and its converter. */
-const REF_0_2_1 = '4e88dd5'
+/** 0.2.1 as released: commit b82ce36 of this repository, its built plugin and its converter. Every file of it
+ *  is also in dev commit 4e88dd5, but that one is in the private repository's history only, so a clone of this
+ *  repository could not read it. */
+const REF_0_2_1 = 'b82ce36e21ff100e7bc386d58d93536c921a1d09'
 const loadBuilt021 = () => importBuilt(execFileSync('git', ['-C', root, 'show', `${REF_0_2_1}:desktop/plugin.js`], { encoding: 'utf8' }))
 async function converter021(): Promise<{ htmlToMarkdown: (html: string) => string }> {
   const dir = mkdtempSync(join(tmpdir(), 'rp-021-'))

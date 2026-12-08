@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { noCount } from './sent-view.ts'
 import { test } from 'node:test'
 
-import { describeSummary, missedImageLabel } from '../../desktop/src/convert.ts'
-import { bindI18n, en, setLocale, t, zh } from '../../desktop/src/i18n.ts'
-import { applyDraftMarkers, chipsToMarkers, fileLabel, screenshotChip, screenshotMarker, screenshotNumber } from '../../desktop/src/markers.ts'
+import { describeSummary, missedImageLabel } from '../../core/convert.ts'
+import { bindI18n, en, setLocale, t, zh } from '../../core/i18n.ts'
+import { applyDraftMarkers, chipsToMarkers, fileLabel, screenshotChip, screenshotMarker, screenshotNumber } from '../../core/markers.ts'
 
 setLocale('en')
 

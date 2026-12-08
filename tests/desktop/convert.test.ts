@@ -7,9 +7,9 @@ import domino from '@mixmark-io/domino'
 import {
   convertHtml, describeSummary, extractImageSources, fillImages, htmlToMarkdown, imageSource, isRich, isTooLarge,
   MAX_HTML_BYTES, MAX_HTML_ELEMENTS, summarizeDocument
-} from '../../desktop/src/convert.ts'
-import { quietRefs } from '../../desktop/src/markers.ts'
-import { setLocale } from '../../desktop/src/i18n.ts'
+} from '../../core/convert.ts'
+import { quietRefs } from '../../core/markers.ts'
+import { setLocale } from '../../core/i18n.ts'
 
 setLocale('zh') // these tests pin the Chinese strings; english.test.ts covers English
 
