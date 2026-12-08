@@ -6,7 +6,25 @@
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
-    "properties": {}
+    "properties": {
+      "saveDir": {
+        "type": "string",
+        "description": "Absolute directory for saved clipboard images and long-text files (~ allowed). Default: ~/.cache/rich-paste"
+      },
+      "longTextBytes": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "description": "Plain text of at least this many UTF-8 bytes is saved to a file and its link pasted. Default: 65536"
+      },
+      "imageFormat": {
+        "type": "string",
+        "description": "How a clipboard image is pasted: 'markdown' for ![name](path), or a template with {path}, {name}, {filename}, {dir}. Default: markdown"
+      },
+      "allowRemoteBrowser": {
+        "type": "boolean",
+        "description": "Allow rich paste when the Control UI is not opened from a loopback address. The clipboard is still the Gateway host's. Default: false"
+      }
+    }
   },
   "activation": {
     "onStartup": true
@@ -15,7 +33,7 @@
     "action"
   ],
   "controlUi": {
-    "entry": "dist/control-ui/c88a30b1d77c2a402a1f26774d00db9329cb26abe947d7e76656db5f359f1245/index.js"
+    "entry": "dist/control-ui/926a35195bd299c945ea8b841bf309bff34a0787401b48bb5d27c0e03e8ff2f0/index.js"
   },
   "contracts": {
     "tools": []

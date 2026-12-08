@@ -1,34 +1,78 @@
-// The one operation of the skeleton, declared once for the backend (index.ts) and the browser
-// (control-ui.ts imports it as a type only). It is a query: it only reads, so the Gateway asks the
-// browser for operator.read, not operator.write.
+// The one operation of the OpenClaw half, declared once for the backend (index.ts) and the browser
+// (control-ui.ts imports it as a type only). It is an action, not a query: it saves files on the
+// Gateway host, so the Gateway asks the browser for operator.write.
 
 import { Type } from 'typebox'
 import { defineFeatureContract } from 'openclaw/plugin-sdk/feature-contract'
 
-import { MAX_FILES } from './clipboard.js'
+// Explicit tuples: Type.Union over a .map() array loses the literal types (Static becomes never).
+const kindSchema = Type.Union([
+  Type.Literal('file'),
+  Type.Literal('file-list'),
+  Type.Literal('image'),
+  Type.Literal('html'),
+  Type.Literal('whole-page'),
+  Type.Literal('long-text'),
+  Type.Literal('text')
+])
+const errorSchema = Type.Union([
+  Type.Literal('shared-gateway'),
+  Type.Literal('remote-gateway'),
+  Type.Literal('unsupported-platform'),
+  Type.Literal('empty-clipboard'),
+  Type.Literal('read-failed'),
+  Type.Literal('save-failed'),
+  Type.Literal('plan-failed')
+])
 
 export const contract = defineFeatureContract({
   pluginId: 'rich-paste',
   operations: {
-    clipboard: {
-      kind: 'query',
-      description: 'Describe the macOS pasteboard: the files on it, and whether it also carries HTML, an image or plain text.',
-      input: Type.Object({}, { additionalProperties: false }),
-      output: Type.Object(
+    paste: {
+      kind: 'action',
+      description: 'Read the Gateway host\'s macOS clipboard and plan the rich paste: the text for the draft, with the clipboard image and long text saved to files on the Gateway.',
+      input: Type.Object(
         {
-          supported: Type.Boolean(),
-          files: Type.Array(Type.String({ maxLength: 4096 }), { maxItems: MAX_FILES }),
-          fileCount: Type.Integer({ minimum: 0 }),
-          hasHtml: Type.Boolean(),
-          htmlLength: Type.Integer({ minimum: 0 }),
-          hasImage: Type.Boolean(),
-          imageBytes: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]),
-          imageTypes: Type.Array(Type.String({ maxLength: 128 }), { maxItems: 32 }),
-          hasText: Type.Boolean(),
-          runtime: Type.String({ maxLength: 64 })
+          /** The Control UI page was opened from a loopback address: the browser is (almost certainly) on the Gateway host. */
+          browserLocal: Type.Boolean(),
+          /** The browser's host.locale; the core's labels in the pasted text follow it. */
+          locale: Type.String({ maxLength: 35 })
         },
         { additionalProperties: false }
-      )
+      ),
+      output: Type.Union([
+        Type.Object(
+          {
+            ok: Type.Literal(true),
+            kind: kindSchema,
+            /** What to paste, exactly; the contract's rows, Markdown style. */
+            text: Type.String({ maxLength: 1_048_576 }),
+            multiline: Type.Boolean(),
+            /** What was written on the Gateway before this answer: the image and/or the long text. */
+            saved: Type.Array(
+              Type.Object(
+                {
+                  path: Type.String({ maxLength: 4096 }),
+                  name: Type.String({ maxLength: 256 }),
+                  kind: Type.Union([Type.Literal('image'), Type.Literal('long-text')])
+                },
+                { additionalProperties: false }
+              ),
+              { maxItems: 2 }
+            ),
+            fallback: Type.Optional(Type.Union([Type.Literal('too-big'), Type.Literal('nothing-converted')]))
+          },
+          { additionalProperties: false }
+        ),
+        Type.Object(
+          {
+            ok: Type.Literal(false),
+            error: errorSchema,
+            detail: Type.Optional(Type.String({ maxLength: 300 }))
+          },
+          { additionalProperties: false }
+        )
+      ])
     }
   },
   events: {}
