@@ -4,18 +4,20 @@
 // The fake-runner cases run everywhere; the live ones need macOS and are skipped elsewhere.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { deflateSync } from 'node:zlib'
 
-import { CLIPBOARD_JXA, MAX_FILES, PASTEBOARD_ENV, parsePasteboardJson, readClipboard } from '../src/clipboard.ts'
+import { CLIPBOARD_JXA, HTML_CHAR_CAP, MAX_FILES, PASTEBOARD_ENV, parsePasteboardJson, readClipboardContents } from '../src/clipboard.ts'
 
 const live = process.platform === 'darwin'
 const SANDBOX = live ? mkdtempSync(join(tmpdir(), 'rich-paste-test-')) : ''
 const PASTEBOARD = `rich-paste-test-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
 const ENV = { ...process.env, [PASTEBOARD_ENV]: PASTEBOARD }
+/** Temp image files the reader wrote; removed at the end so the test leaves nothing behind. */
+const tempImages: string[] = []
 
 // Puts things on the private pasteboard, one item per spec: a path, "html:<markup>", "text:<string>" or
 // "png:<path>". The items hand their data to the pasteboard server lazily, so the script reads them back
@@ -56,7 +58,7 @@ function osascript(script: string, args: string[]) {
 }
 
 const put = (...specs: string[]) => osascript(WRITER, [PASTEBOARD, ...specs])
-const read = () => readClipboard(ENV)
+const read = () => readClipboardContents(ENV)
 
 after(() => {
   if (!live) return
@@ -65,6 +67,7 @@ after(() => {
   } catch {
     // the pasteboard goes away with this login session anyway
   }
+  for (const path of tempImages) rmSync(path, { force: true })
   rmSync(SANDBOX, { recursive: true, force: true })
 })
 
@@ -111,6 +114,7 @@ test('the reader points itself at the pasteboard named in the environment', () =
   assert.match(CLIPBOARD_JXA, /pasteboardWithName\(named\) : \$\.NSPasteboard\.generalPasteboard/)
   assert.ok(CLIPBOARD_JXA.includes(`"${PASTEBOARD_ENV}"`))
   assert.ok(CLIPBOARD_JXA.includes(`var MAX_FILES = ${MAX_FILES};`))
+  assert.ok(CLIPBOARD_JXA.includes(`var HTML_CHAR_CAP = ${HTML_CHAR_CAP};`))
   // A raw line break inside that regular expression would end the script early.
   assert.ok(CLIPBOARD_JXA.includes('!/[\\n\\r]/.test(p)'), 'the newline filter stays escaped inside the script')
   assert.equal(MAX_FILES, 100)
@@ -118,45 +122,59 @@ test('the reader points itself at the pasteboard named in the environment', () =
 
 test('the reader hands the environment to osascript', async () => {
   const seen: NodeJS.ProcessEnv[] = []
-  const report = await readClipboard({ ...process.env, [PASTEBOARD_ENV]: 'rich-paste-unit' }, 'darwin', async (source, env) => {
+  const contents = await readClipboardContents({ ...process.env, [PASTEBOARD_ENV]: 'rich-paste-unit' }, 'darwin', async (source, env) => {
     seen.push(env)
     assert.equal(source, CLIPBOARD_JXA)
-    return '{"total":0,"paths":[],"htmlLength":0,"imageBytes":-1,"imageTypes":[],"hasText":false}'
+    return '{"total":0,"paths":[],"html":null,"htmlTruncated":false,"text":null,"image":null}'
   })
   assert.equal(seen[0][PASTEBOARD_ENV], 'rich-paste-unit')
-  assert.deepEqual(report.files, [])
-  assert.equal(report.supported, true)
+  assert.deepEqual(contents.paths, [])
+  assert.equal(contents.html, null)
+  assert.equal(contents.image, null)
 })
 
-test('away from macOS nothing is read and the report says so', async () => {
+test('away from macOS the reader refuses rather than pretending the clipboard is empty', async () => {
   let calls = 0
-  const report = await readClipboard(ENV, 'linux', async () => {
+  await assert.rejects(readClipboardContents(ENV, 'linux', async () => {
     calls++
     return ''
-  })
+  }), /only readable on macOS/)
   assert.equal(calls, 0)
-  assert.equal(report.supported, false)
-  assert.deepEqual([report.files, report.fileCount, report.hasHtml, report.hasImage, report.imageBytes, report.hasText], [[], 0, false, false, null, false])
-  assert.match(report.runtime, /^(bun |node v)/)
 })
 
-test('the answer becomes a report, with hasHtml and hasImage derived from the sizes', () => {
-  const facts = parsePasteboardJson('{"total":3,"paths":["/a/b.txt"],"htmlLength":36,"imageBytes":80,"imageTypes":["public.png"],"hasText":true}\n')
-  assert.deepEqual(facts, { total: 3, paths: ['/a/b.txt'], htmlLength: 36, imageBytes: 80, imageTypes: ['public.png'], hasText: true })
+test('the answer becomes the clipboard contents, image as a temp file reference', () => {
+  const contents = parsePasteboardJson('{"total":3,"paths":["/a/b.txt"],"html":"<p>x</p>","htmlTruncated":false,"text":"x","image":{"tempPath":"/tmp/rich-paste-abc.png","type":"public.png","bytes":80}}\n')
+  assert.deepEqual(contents, {
+    total: 3,
+    paths: ['/a/b.txt'],
+    html: '<p>x</p>',
+    htmlTruncated: false,
+    text: 'x',
+    image: { tempPath: '/tmp/rich-paste-abc.png', type: 'public.png', bytes: 80 }
+  })
 })
 
 test('an answer that is not what the reader prints is refused', () => {
-  for (const bad of ['', 'not json', 'null', '[]', '{"total":"1","paths":[],"htmlLength":0,"imageBytes":-1,"imageTypes":[],"hasText":false}', '{"total":1,"paths":"x","htmlLength":0,"imageBytes":-1,"imageTypes":[],"hasText":false}', '{"total":1,"paths":[],"htmlLength":0,"imageBytes":-2,"imageTypes":[],"hasText":false}', '{"total":1,"paths":[],"htmlLength":0,"imageBytes":0,"imageTypes":[],"hasText":"yes"}']) {
-    assert.throws(() => parsePasteboardJson(bad), /pasteboard reader/, bad)
-  }
+  const base = { total: 1, paths: [], html: null, htmlTruncated: false, text: null, image: null }
+  const bad = [
+    '', 'not json', 'null', '[]',
+    JSON.stringify({ ...base, total: '1' }),
+    JSON.stringify({ ...base, paths: 'x' }),
+    JSON.stringify({ ...base, html: 5 }),
+    JSON.stringify({ ...base, htmlTruncated: 'yes' }),
+    JSON.stringify({ ...base, text: 5 }),
+    JSON.stringify({ ...base, image: { tempPath: 'relative.png', type: 'public.png', bytes: 1 } }),
+    JSON.stringify({ ...base, image: { tempPath: '/tmp/a.png', type: 'public.png', bytes: 0 } })
+  ]
+  for (const answer of bad) assert.throws(() => parsePasteboardJson(answer), /pasteboard reader/, answer)
 })
 
 test('a failing osascript becomes one caller-safe error', async () => {
   const failure = Object.assign(new Error('Command failed'), { code: 1, stderr: 'execution error: not allowed (-1743)\n' })
-  await assert.rejects(readClipboard(ENV, 'darwin', async () => { throw failure }), { message: 'Could not read the macOS pasteboard: osascript failed (1): execution error: not allowed (-1743)' })
+  await assert.rejects(readClipboardContents(ENV, 'darwin', async () => { throw failure }), { message: 'Could not read the macOS pasteboard: osascript failed (1): execution error: not allowed (-1743)' })
   const timeout = Object.assign(new Error('Command failed'), { killed: true, code: null })
-  await assert.rejects(readClipboard(ENV, 'darwin', async () => { throw timeout }), { message: 'Could not read the macOS pasteboard: osascript did not answer within 5 seconds' })
-  await assert.rejects(readClipboard(ENV, 'darwin', async () => 'garbage'), { message: 'Could not read the macOS pasteboard: the pasteboard reader did not print JSON' })
+  await assert.rejects(readClipboardContents(ENV, 'darwin', async () => { throw timeout }), { message: 'Could not read the macOS pasteboard: osascript did not answer within 10 seconds' })
+  await assert.rejects(readClipboardContents(ENV, 'darwin', async () => 'garbage'), { message: 'Could not read the macOS pasteboard: the pasteboard reader did not print JSON' })
 })
 
 test('every file copied in Finder is listed, in order, as it is named', { skip: !live }, async () => {
@@ -166,72 +184,74 @@ test('every file copied in Finder is listed, in order, as it is named', { skip: 
   const quoted = touch(join(SANDBOX, "it's.txt"))
   const chinese = touch(join(SANDBOX, '中文 名.txt'))
   put(plain, join(SANDBOX, 'folder'), spaced, quoted, chinese)
-  const report = await read()
+  const contents = await read()
   // Only a folder is marked, by a trailing slash; quoting for a shell is the caller's job.
-  assert.deepEqual(report.files, [plain, join(SANDBOX, 'folder') + '/', spaced, quoted, chinese])
-  assert.equal(report.fileCount, 5)
-  assert.deepEqual([report.hasHtml, report.hasImage, report.hasText], [false, false, false])
-  assert.equal(report.supported, true)
+  assert.deepEqual(contents.paths, [plain, join(SANDBOX, 'folder') + '/', spaced, quoted, chinese])
+  assert.equal(contents.total, 5)
+  assert.deepEqual([contents.html, contents.text, contents.image], [null, null, null])
 })
 
 test('a file that no longer exists is left out of the list and off the count', { skip: !live }, async () => {
   const plain = touch(join(SANDBOX, 'plain.txt'))
   const spaced = touch(join(SANDBOX, 'two words.txt'))
   put(plain, join(SANDBOX, 'gone.txt'), spaced)
-  const report = await read()
-  assert.deepEqual(report.files, [plain, spaced])
-  assert.equal(report.fileCount, 2)
+  const contents = await read()
+  assert.deepEqual(contents.paths, [plain, spaced])
+  assert.equal(contents.total, 2)
 })
 
 test('a long Finder selection is cut at the limit and still counted in full', { skip: !live }, async () => {
   const paths: string[] = []
   for (let index = 0; index < MAX_FILES + 3; index++) paths.push(touch(join(SANDBOX, `f${String(index).padStart(3, '0')}.txt`)))
   put(...paths)
-  const report = await read()
-  assert.equal(report.files.length, MAX_FILES)
-  assert.deepEqual(report.files, paths.slice(0, MAX_FILES))
-  assert.equal(report.fileCount, MAX_FILES + 3)
+  const contents = await read()
+  assert.equal(contents.paths.length, MAX_FILES)
+  assert.deepEqual(contents.paths, paths.slice(0, MAX_FILES))
+  assert.equal(contents.total, MAX_FILES + 3)
 })
 
-test('HTML is reported with its length, next to the plain text it ships with', { skip: !live }, async () => {
+test('HTML arrives as the string, next to the plain text it ships with', { skip: !live }, async () => {
   const html = '<h1>标题</h1><p>Hello <b>world</b></p>'
   put(`html:${html}`)
-  const report = await read()
-  assert.equal(report.hasHtml, true)
-  assert.equal(report.htmlLength, html.length)
-  assert.equal(report.hasText, true)
-  assert.equal(report.hasImage, false)
+  const contents = await read()
+  assert.equal(contents.html, html)
+  assert.equal(contents.htmlTruncated, false)
+  assert.equal(contents.text, '标题Hello world')
+  assert.equal(contents.image, null)
 })
 
-test('an image is reported with the size of its PNG, not of its TIFF', { skip: !live }, async () => {
+test('an image is written to a private temp file as PNG, not carried through stdout', { skip: !live }, async () => {
   const png = join(SANDBOX, 'shot.png')
   const bytes = tinyPng()
   writeFileSync(png, bytes)
   put(`png:${png}`)
-  const report = await read()
-  assert.equal(report.hasImage, true)
-  assert.equal(report.imageBytes, bytes.length)
-  assert.deepEqual(report.imageTypes, ['public.png', 'public.tiff'])
-  assert.equal(report.hasHtml, false)
+  const contents = await read()
+  assert.ok(contents.image, 'an image was found')
+  tempImages.push(contents.image!.tempPath)
+  assert.equal(contents.image!.type, 'public.png')
+  assert.equal(contents.image!.bytes, bytes.length)
+  assert.ok(existsSync(contents.image!.tempPath), 'the temp file exists')
+  assert.deepEqual(readFileSync(contents.image!.tempPath), bytes, 'the temp file holds the PNG bytes')
+  assert.equal(contents.html, null)
 })
 
 test('plain text is no file list, no HTML and no image', { skip: !live }, async () => {
   put('text:plain text, not a file')
-  const report = await read()
-  assert.deepEqual([report.files, report.fileCount, report.hasHtml, report.hasImage, report.imageBytes], [[], 0, false, false, null])
-  assert.equal(report.hasText, true)
+  const contents = await read()
+  assert.deepEqual([contents.paths, contents.total, contents.html, contents.image], [[], 0, null, null])
+  assert.equal(contents.text, 'plain text, not a file')
 })
 
 test('an empty pasteboard reads as empty everywhere', { skip: !live }, async () => {
   put()
-  const report = await read()
-  assert.deepEqual([report.files, report.fileCount, report.hasHtml, report.hasImage, report.imageBytes, report.hasText], [[], 0, false, false, null, false])
+  const contents = await read()
+  assert.deepEqual([contents.paths, contents.total, contents.html, contents.htmlTruncated, contents.text, contents.image], [[], 0, null, false, null, null])
 })
 
 test('without the test variable the reader answers about the general pasteboard (shape only)', { skip: !live }, async () => {
   // Must not depend on what the user last copied.
-  const report = await readClipboard(process.env)
-  assert.equal(report.supported, true)
-  assert.equal(typeof report.fileCount, 'number')
-  assert.equal(report.files.length, Math.min(report.fileCount, MAX_FILES))
+  const contents = await readClipboardContents(process.env)
+  assert.equal(typeof contents.total, 'number')
+  assert.equal(contents.paths.length, Math.min(contents.total, MAX_FILES))
+  if (contents.image) tempImages.push(contents.image.tempPath)
 })
